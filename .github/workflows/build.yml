@@ -1,1 +1,346 @@
+name: Build cache
 
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "android (NDK arm64) or x86 (gcc)"
+        default: "x86"
+      opt:
+        description: "Optimization flag"
+        default: "-O0"
+      focus:
+        description: "Guest function addresses (hex, space separated) to disassemble into the bundle (out/focus.txt)"
+        default: "7A1800 484710 76D210 7677E0 76C210 79E197 7AB7E0 741F90 75D8B0 75D120"
+      words:
+        description: "Addresses (hex) whose next 8 dwords are dumped (jump tables, globals) into out/focus.txt"
+        default: "9340F8 934158 934064 9340D0 9340B4 9340A4"
+      callers:
+        description: "Function addresses (hex): list every call site and every pointer reference to them"
+        default: "777AD0 774BA0 767270 7655E0"
+      include_obj:
+        description: "Put obj/*.o in the encrypted bundle (true = big upload, only for disassembly)"
+        default: "false"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 340
+    env:
+      PCRECOMP_COMMIT: 8c92919a99aaf9e129af5787776bca84863468cc
+      TARGET: ${{ inputs.target }}
+      OPT: ${{ inputs.opt }}
+    steps:
+      - uses: actions/checkout@v4
+
+      # Private source: patches/ and runtime/tfd_runtime.c are NOT stored in this public repo.
+      # Secrets: TFD_PATCH_URL (patches.enc), TFD_RT_URL (runtime.enc), ENC_PASS. Both files are AES-256 encrypted tarballs / sources.
+      - name: Fetch private source
+        env:
+          TFD_PATCH_URL: ${{ secrets.TFD_PATCH_URL }}
+          TFD_RT_URL: ${{ secrets.TFD_RT_URL }}
+          ENC_PASS: ${{ secrets.ENC_PASS }}
+        run: |
+          set +x
+          for v in TFD_PATCH_URL TFD_RT_URL ENC_PASS; do
+            [ -n "${!v}" ] || { echo "Missing secret $v"; exit 1; }
+          done
+          mkdir -p runtime out
+          curl -fsSL "$TFD_PATCH_URL" -o patches.enc 2>/dev/null || { echo "patches download failed"; exit 1; }
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass env:ENC_PASS -in patches.enc -out patches.tgz 2>/dev/null || { echo "patches decrypt failed"; exit 1; }
+          tar -xzf patches.tgz 2>/dev/null || { echo "patches untar failed"; exit 1; }
+          curl -fsSL "$TFD_RT_URL" -o runtime.enc 2>/dev/null || { echo "runtime download failed"; exit 1; }
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass env:ENC_PASS -in runtime.enc -out runtime/tfd_runtime.c 2>/dev/null || { echo "runtime decrypt failed"; exit 1; }
+          rm -f patches.enc patches.tgz runtime.enc
+          echo "private source ok"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Prepare tools
+        run: |
+          git clone -q https://github.com/sp00nznet/pcrecomp.git pcrecomp
+          git -C pcrecomp checkout -q "$PCRECOMP_COMMIT"
+          mkdir -p input out obj
+          python -m pip install -q capstone==5.0.7
+          test -f patches/lift32_sse.py || { echo "Missing patches/lift32_sse.py"; exit 1; }
+          for f in patches/dedupe_stubs.py patches/gen_imports.py patches/gen_bogus_subs.py runtime/tfd_runtime.c; do
+            test -f "$f" || { echo "Missing $f"; exit 1; }
+          done
+          cp patches/lift32_sse.py pcrecomp/tools/lift/lift32_sse.py
+          python patches/patch_lift32.py pcrecomp/tools/lift/lift32.py 2>> out/py.err || { echo "patch_lift32 failed (see py.err in bundle)"; exit 1; }
+          python -m py_compile pcrecomp/tools/lift/lift32.py pcrecomp/tools/lift/lift32_sse.py 2>> out/py.err || { echo "py_compile failed (see py.err in bundle)"; exit 1; }
+
+      # Secrets: TFD_EXE_URL, TFD_EXE_SIZE, TFD_EXE_SHA256, ENC_PASS
+      - name: Fetch input
+        env:
+          TFD_EXE_URL: ${{ secrets.TFD_EXE_URL }}
+          TFD_EXE_SIZE: ${{ secrets.TFD_EXE_SIZE }}
+          TFD_EXE_SHA256: ${{ secrets.TFD_EXE_SHA256 }}
+          ENC_PASS: ${{ secrets.ENC_PASS }}
+        run: |
+          set +x
+          for v in TFD_EXE_URL TFD_EXE_SIZE TFD_EXE_SHA256 ENC_PASS; do
+            [ -n "${!v}" ] || { echo "Missing secret $v"; exit 1; }
+          done
+          curl -fsSL "$TFD_EXE_URL" -o input/in.bin
+          [ "$(stat -c%s input/in.bin)" = "$TFD_EXE_SIZE" ] || { echo "Input size mismatch"; exit 1; }
+          echo "$TFD_EXE_SHA256  input/in.bin" | sha256sum -c - > /dev/null || { echo "Input hash mismatch"; exit 1; }
+          echo "input ok"
+
+      # Optional secret TFD_DATA_URL: direct link to a .zip/.tar holding the game's data folder (data000.cpk ...).
+      # Nothing from it is printed or uploaded; it only feeds the headless smoke run (TFD_ROOT).
+      - name: Fetch game data (optional)
+        env:
+          TFD_DATA_URL: ${{ secrets.TFD_DATA_URL }}
+        run: |
+          set +x
+          mkdir -p gamedata
+          if [ -z "$TFD_DATA_URL" ]; then echo "no game data secret set"; exit 0; fi
+          curl -fsSL "$TFD_DATA_URL" -o data.bin || { echo "data download failed"; exit 0; }
+          if unzip -tq data.bin > /dev/null 2>&1; then unzip -q -o data.bin -d gamedata; else tar -xf data.bin -C gamedata || echo "data extract failed"; fi
+          rm -f data.bin
+          P=$(find gamedata -maxdepth 5 -iname 'data000.cpk' | head -1)
+          if [ -z "$P" ]; then echo "data000.cpk not found in archive"; exit 0; fi
+          D=$(dirname "$P")
+          if [ "$(basename "$D" | tr 'A-Z' 'a-z')" = "data" ]; then
+            ROOT=$(dirname "$D")
+          else
+            mkdir -p gamedata_root && ln -sfn "$GITHUB_WORKSPACE/$D" gamedata_root/data && ROOT=gamedata_root
+          fi
+          echo "TFD_ROOT=$GITHUB_WORKSPACE/$ROOT" >> "$GITHUB_ENV"
+          echo "game data ok: $(ls "$D" | wc -l) entries, $(du -sh "$D" | cut -f1)"
+
+      # Output goes to files only: public logs stay empty of game details.
+      - name: Generate
+        working-directory: pcrecomp
+        run: |
+          python -u -m tools "$GITHUB_WORKSPACE/input/in.bin" --all \
+            --output "$GITHUB_WORKSPACE/out/gen" \
+            --functions-json "$GITHUB_WORKSPACE/out/functions.json" \
+            --pe-json "$GITHUB_WORKSPACE/out/pe.json" \
+            --stubs "$GITHUB_WORKSPACE/out/import_stubs.c" \
+            --split 250 > "$GITHUB_WORKSPACE/out/lift.log" 2>&1 \
+            || { echo "generate failed"; exit 1; }
+          echo "generate done"
+
+      - name: Summary (file only)
+        run: |
+          cd out
+          grep -h 'UNIMPLEMENTED:' gen/*.c | sed -E 's/.*UNIMPLEMENTED: ([a-z0-9]+).*0x([0-9A-F]+):.*/\1 0x\2/' | sort > unimplemented.txt || true
+          {
+            echo "generated C files: $(ls gen/recomp_*.c 2>/dev/null | wc -l)"
+            echo "unimplemented total: $(wc -l < unimplemented.txt)"
+            awk '{c[$1]++} END{for(k in c) print c[k], k}' unimplemented.txt | sort -rn
+          } > summary.txt
+          echo "unimplemented total: $(wc -l < unimplemented.txt)"
+
+      # Native x86 disassembly of the functions listed in the "focus" input; goes only into the encrypted bundle.
+      - name: Focus disassembly
+        if: always()
+        env:
+          FOCUS: ${{ inputs.focus }}
+          WORDS: ${{ inputs.words }}
+          CALLERS: ${{ inputs.callers }}
+        run: |
+          set +x
+          python - <<'PY' || echo "focus disassembly failed"
+          import json, os, struct, bisect
+          from capstone import Cs, CS_ARCH_X86, CS_MODE_32
+          pe = json.load(open('out/pe.json')); fn = json.load(open('out/functions.json'))
+          base = pe['image_base']; data = open('input/in.bin', 'rb').read()
+          size = {x['address_int']: x['size'] for x in fn}
+          def off(va):
+              rva = va - base
+              for s in pe['sections']:
+                  if s['virtual_address'] <= rva < s['virtual_address'] + max(s['virtual_size'], s['raw_size']):
+                      return s['raw_offset'] + rva - s['virtual_address']
+              return None
+          md = Cs(CS_ARCH_X86, CS_MODE_32)
+          out = open('out/focus.txt', 'w')
+          for a in os.environ.get('FOCUS', '').split():
+              va = int(a, 16); n = size.get(va, 0x200); o = off(va)
+              out.write('\n===== sub_%08X size=%d =====\n' % (va, n))
+              if o is None:
+                  out.write('(not mapped)\n'); continue
+              for i in md.disasm(data[o:o + n + 16], va):
+                  if i.address >= va + n: break
+                  out.write('%08X  %s %s\n' % (i.address, i.mnemonic, i.op_str))
+          fns = sorted((x['address_int'], x['name']) for x in fn)
+          starts = [a for a, _ in fns]
+          def fname(va):
+              i = bisect.bisect_right(starts, va) - 1
+              return '%s+0x%X' % (fns[i][1], va - fns[i][0]) if i >= 0 else '?'
+          def va_of(o):
+              for s in pe['sections']:
+                  if s['raw_offset'] <= o < s['raw_offset'] + s['raw_size']:
+                      return base + s['virtual_address'] + o - s['raw_offset']
+              return None
+          out.write('\n\n##### WORDS (8 dwords each) #####\n')
+          for a in os.environ.get('WORDS', '').split():
+              va = int(a, 16); o = off(va)
+              if o is None: out.write('%08X: (not mapped)\n' % va); continue
+              ws = struct.unpack('<8I', data[o:o + 32].ljust(32, b'\0'))
+              out.write('%08X: %s\n' % (va, ' '.join('%08X' % w for w in ws)))
+          out.write('\n##### CALLERS / REFERENCES #####\n')
+          text = [s for s in pe['sections'] if s['name'] == '.text'][0]
+          t0 = text['raw_offset']; tb = base + text['virtual_address']
+          tdata = data[t0:t0 + text['raw_size']]
+          for a in os.environ.get('CALLERS', '').split():
+              tgt = int(a, 16)
+              out.write('--- %08X (%s)\n' % (tgt, fname(tgt)))
+              for opc, nm in ((0xE8, 'call'), (0xE9, 'jmp')):
+                  pos = tdata.find(bytes([opc]))
+                  while pos != -1:
+                      if pos + 5 <= len(tdata):
+                          rel = struct.unpack('<i', tdata[pos + 1:pos + 5])[0]
+                          if tb + pos + 5 + rel == tgt:
+                              out.write('  %s at %08X  in %s\n' % (nm, tb + pos, fname(tb + pos)))
+                      pos = tdata.find(bytes([opc]), pos + 1)
+              pat = struct.pack('<I', tgt); pos = data.find(pat)
+              while pos != -1:
+                  v = va_of(pos)
+                  if v is not None:
+                      out.write('  ptr/imm at %08X (%s)\n' % (v, fname(v) if tb <= v < tb + text['raw_size'] else 'data'))
+                  pos = data.find(pat, pos + 1)
+          out.close()
+          PY
+          ls -l out/focus.txt 2>/dev/null || true
+
+      - name: Compile
+        run: |
+          set +x
+          if [ "$TARGET" = "x86" ]; then
+            CC=gcc
+          else
+            NDK="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}"
+            CC="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android28-clang"
+          fi
+          INC=$(find pcrecomp/runtime -name '*.h' -printf '-I%h\n' | sort -u | tr '\n' ' ')
+          RELAX="-Wno-implicit-function-declaration -Wno-implicit-int -Wno-int-conversion -Wno-incompatible-pointer-types -Wno-incompatible-function-pointer-types"
+          # Hook at every lifted guest function entry (see __cyg_profile_func_enter in the runtime): gives the green-thread
+          # scheduler a switch point inside pure guest spin loops that never call an import.
+          if [ "$TARGET" = "x86" ]; then INSTR="-finstrument-functions -finstrument-functions-exclude-file-list=.h,/usr/include"; else INSTR="-finstrument-functions"; fi
+          export CC OPT INC RELAX INSTR
+          cat > build_one.sh <<'EOF'
+          #!/bin/sh
+          f="$1"; b=$(basename "$f" .c)
+          if ! $CC -c $OPT $INSTR -fPIC -fno-strict-aliasing -w $RELAX -include out/protos.h -Iout/gen -Iout $INC "$f" -o "obj/$b.o" 2> "obj/$b.err"; then
+            echo "$b" >> obj/failed.txt
+          fi
+          EOF
+          chmod +x build_one.sh
+          # Every lifted function is `void name(void)`. Declare them all up front so clang
+          # does not assume `int name()` for forward calls (the "conflicting types" error).
+          # import_stubs.c can define the same bridge twice (same ordinal from 2 DLLs): keep first.
+          python patches/dedupe_stubs.py out/import_stubs.c out/dedupe.txt 2>> out/py.err
+          grep -h -E '^void [A-Za-z0-9_]+\(void\) \{' out/gen/*.c | sed -E 's/ \{.*$/;/' | sort -u > out/protos.h
+          echo "prototypes: $(wc -l < out/protos.h)"
+          touch obj/failed.txt
+          # Smoke test: two files first. If they fail, stop early instead of burning hours.
+          ls out/gen/recomp_000[01].c | xargs -n 1 ./build_one.sh
+          if [ -s obj/failed.txt ]; then
+            echo "SMOKE TEST FAILED"
+            cat obj/*.err | grep -E 'error' | sed -E 's/^.*error: //' | sort | uniq -c | sort -rn | head -40 > out/compile-errors.txt || true
+            head -25 out/compile-errors.txt
+            exit 1
+          fi
+          echo "smoke test ok"
+          ls out/gen/*.c out/import_stubs.c 2>/dev/null | xargs -P 4 -n 1 ./build_one.sh
+          cat obj/*.err 2>/dev/null | grep -E 'error' | sed -E 's/^.*error: //' | sort | uniq -c | sort -rn | head -40 > out/compile-errors.txt || true
+          echo "compiled objects: $(ls obj/*.o 2>/dev/null | wc -l)"
+          echo "failed files: $(sort -u obj/failed.txt | wc -l)"
+
+      - name: Link
+        if: always()
+        run: |
+          set +x
+          [ -n "$(ls obj/*.o 2>/dev/null)" ] || { echo "no objects"; exit 0; }
+          if [ "$TARGET" = "x86" ]; then
+            CC=gcc; NM=nm; BIN=""
+          else
+            NDK="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}"
+            BIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+            CC="$BIN/aarch64-linux-android28-clang"; NM="$BIN/llvm-nm"
+          fi
+          LIFT_OBJS=$(ls obj/*.o | grep -v '/import_stubs.o')   # bridges there are unused (imports go via the runtime)
+
+          # 1) symbols still missing from the lifted code alone
+          $NM --defined-only -g $LIFT_OBJS 2>/dev/null | awk 'NF==3 && $2 ~ /^[TDBRSW]$/ {print $3}' | sort > out/def_all.txt
+          sort -u out/def_all.txt > out/def_uniq.txt
+          uniq -d out/def_all.txt > out/duplicates.txt
+          $NM -u -g $LIFT_OBJS 2>/dev/null | awk 'NF==2 && $1=="U" {print $2}' | sort -u > out/undef_all.txt
+          comm -23 out/undef_all.txt out/def_uniq.txt > out/undefined.txt
+
+          # 2) runtime: imports table from pe.json, stubs for bogus sub_*, the runtime itself
+          mkdir -p obj_rt
+          python patches/gen_imports.py out/pe.json out/tfd_imports_gen.c 2>> out/py.err
+          python patches/gen_bogus_subs.py out/undefined.txt out/bogus_subs.c 2>> out/py.err
+          for f in runtime/tfd_runtime.c out/tfd_imports_gen.c out/bogus_subs.c; do
+            $CC -c $OPT -fPIC -fno-strict-aliasing -w -Ipcrecomp/runtime/recomp32 "$f" -o "obj_rt/$(basename "$f" .c).o" 2>> out/rt-compile.err \
+              || echo "runtime compile FAILED: $f"
+          done
+          head -30 out/rt-compile.err 2>/dev/null || true
+
+          # 3) what is still missing with the runtime in
+          RT_OBJS=$(ls obj_rt/*.o 2>/dev/null)
+          $NM --defined-only -g $RT_OBJS 2>/dev/null | awk 'NF==3 && $2 ~ /^[TDBRSW]$/ {print $3}' | sort -u > out/def_rt.txt
+          sort -u out/def_uniq.txt out/def_rt.txt > out/def_final.txt
+          $NM -u -g $LIFT_OBJS $RT_OBJS 2>/dev/null | awk 'NF==2 && $1=="U" {print $2}' | sort -u > out/undef_final_all.txt
+          comm -23 out/undef_final_all.txt out/def_final.txt > out/undefined_final.txt
+
+          # 4) link: x86 -> runnable executable (real link errors), android -> shared lib
+          if [ "$TARGET" = "x86" ]; then
+            $CC -o out/tfd_run $LIFT_OBJS $RT_OBJS -lm -ldl -lpthread 2> out/link.err && L=ok || L=FAILED
+            OUT=out/tfd_run
+          else
+            $CC -shared -o out/libtfd.so $LIFT_OBJS $RT_OBJS -lm -ldl -llog -Wl,--unresolved-symbols=ignore-all -Wl,-z,notext 2> out/link.err && L=ok || L=FAILED
+            OUT=out/libtfd.so
+            if [ -f "$OUT" ]; then "$BIN/llvm-strip" --strip-unneeded "$OUT"; fi
+          fi
+          {
+            echo "link: $L ($TARGET)"
+            echo "duplicate symbols: $(wc -l < out/duplicates.txt)"
+            echo "undefined (lift only): $(wc -l < out/undefined.txt)"
+            echo "undefined (with runtime): $(wc -l < out/undefined_final.txt)"
+            echo "bogus stubs: $(grep -c '^void sub_' out/bogus_subs.c || true)"
+            if [ -f "$OUT" ]; then ls -l "$OUT" | awk '{print "output size:", $5}'; fi
+          } > out/link-summary.txt
+          cat out/link-summary.txt
+
+      # x86 only: run the lifted game headless. Output goes to a file, not the public log.
+      - name: Smoke run (x86 only)
+        if: always() && inputs.target == 'x86'
+        run: |
+          set +x
+          [ -x out/tfd_run ] || { echo "no tfd_run"; exit 0; }
+          RC=0
+          timeout 180 ./out/tfd_run input/in.bin > out/run.log 2>&1 || RC=$?
+          echo "exit code: $RC (124 = timeout, 99 = crash report, 97 = arena exhausted)"
+          echo "log lines: $(wc -l < out/run.log)"
+          echo "imports seen: $(grep -c '^\[imp\]' out/run.log || true)"
+          echo "unimplemented imports hit: $(grep -c 'UNIMPLEMENTED' out/run.log || true)"
+
+      - name: Encrypt
+        if: always()
+        env:
+          ENC_PASS: ${{ secrets.ENC_PASS }}
+        run: |
+          set +x
+          rm -f obj/*.err
+          OBJ=""; [ "${{ inputs.include_obj }}" = "true" ] && OBJ="obj"
+          tar -czf bundle.tar.gz $OBJ out/summary.txt out/unimplemented.txt out/compile-errors.txt out/lift.log out/pe.json out/functions.json out/dedupe.txt out/link-summary.txt out/undefined.txt out/undefined_final.txt out/duplicates.txt out/link.err out/rt-compile.err out/py.err out/run.log out/focus.txt out/libtfd.so 2>/dev/null || true
+          openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -in bundle.tar.gz -out bundle.enc -pass env:ENC_PASS
+          rm -f bundle.tar.gz
+          ls -lh bundle.enc | awk '{print "bundle size:", $5}'
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: cache-data
+          path: bundle.enc
+          retention-days: 1
