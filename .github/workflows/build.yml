@@ -112,6 +112,11 @@ jobs:
           else
             mkdir -p gamedata_root && ln -sfn "$GITHUB_WORKSPACE/$D" gamedata_root/data && ROOT=gamedata_root
           fi
+          # movie_logo / movie / sound may sit anywhere in the zip (flat or nested): link them next to data/ in the game root
+          for N in movie_logo movie sound; do
+            M=$(find gamedata -maxdepth 5 -type d -iname "$N" | head -1)
+            if [ -n "$M" ] && [ ! -e "$ROOT/$N" ]; then ln -sfn "$GITHUB_WORKSPACE/$M" "$ROOT/$N"; echo "linked $N"; fi
+          done
           echo "TFD_ROOT=$GITHUB_WORKSPACE/$ROOT" >> "$GITHUB_ENV"
           echo "game data ok: $(ls "$D" | wc -l) entries, $(du -sh "$D" | cut -f1)"
 
