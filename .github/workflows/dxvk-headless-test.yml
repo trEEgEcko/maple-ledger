@@ -35,8 +35,12 @@ jobs:
         run: |
           cd dxvk
           meson setup --buildtype release -Denable_d3d10=false -Denable_d3d11=false -Dnative_sdl2=enabled build > ../out/configure.log 2>&1 || { tail -40 ../out/configure.log; exit 1; }
-          ninja -C build -j4 src/d3d9/libdxvk_d3d9.so > ../out/build.log 2>&1 || { grep -E "error|FAILED" ../out/build.log | head -40; exit 1; }
-          cp build/src/d3d9/libdxvk_d3d9.so ../out/
+          ninja -C build -j4 > ../out/build.log 2>&1 || { grep -E "error|FAILED" ../out/build.log | head -40; exit 1; }
+          ls -la build/src/d3d9 | head -20
+          F=$(find build/src/d3d9 -maxdepth 1 -name 'libdxvk_d3d9.so*' | sort | tail -1)
+          [ -n "$F" ] || { echo "d3d9 library not found"; find build -name '*d3d9*.so*' | head; exit 1; }
+          echo "using $F"
+          cp -L "$F" ../out/libdxvk_d3d9.so
 
       - name: Build shim (headless) and test program
         run: |
