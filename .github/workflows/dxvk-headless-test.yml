@@ -182,6 +182,7 @@ jobs:
           static int fail(const char *what, HRESULT hr) { printf("FAIL %s hr=0x%08X\n", what, (unsigned)hr); return 1; }
 
           int main(int argc, char **argv) {
+              setvbuf(stdout, NULL, _IONBF, 0);
               const char *d3d9path = argc > 1 ? argv[1] : "./libdxvk_d3d9.so", *shimpath = argc > 2 ? argv[2] : "./libtfdsdl.so";
               const int W = 1280, H = 720;
               void *shim = dlopen(shimpath, RTLD_NOW | RTLD_GLOBAL);
@@ -244,15 +245,35 @@ jobs:
               return ok ? 0 : 2;
           }
           EOTEST
+          cat > throwlog.cpp <<'EOTHROW'
+          // LD_PRELOAD helper: print every C++ exception thrown (DxvkError carries a std::string message as its first member).
+          #include <dlfcn.h>
+          #include <cstdio>
+          #include <cstring>
+          #include <string>
+          #include <typeinfo>
+          extern "C" void __cxa_throw(void *ex, std::type_info *ti, void (*dest)(void *)) {
+              typedef void (*fn_t)(void *, std::type_info *, void (*)(void *));
+              static fn_t real = (fn_t)dlsym(RTLD_NEXT, "__cxa_throw");
+              const char *n = ti ? ti->name() : "?";
+              if (strstr(n, "DxvkError")) fprintf(stderr, "[throw] DxvkError: %s\n", ((std::string *)ex)->c_str());
+              else fprintf(stderr, "[throw] %s\n", n);
+              fflush(stderr);
+              real(ex, ti, dest);
+              __builtin_unreachable();
+          }
+          EOTHROW
           gcc -Wall -DTFD_HEADLESS -shared -fPIC -O2 -o out/libtfdsdl.so sdlshim.c -ldl
           gcc -Wall -std=gnu11 -O1 -o out/clear_test clear_test.c -ldl
-          cp sdlshim.c clear_test.c out/
+          g++ -shared -fPIC -O1 -o out/libthrowlog.so throwlog.cpp -ldl
+          cp sdlshim.c clear_test.c throwlog.cpp out/
 
       - name: Run test
         run: |
           cd out
           export LD_LIBRARY_PATH="$PWD"
-          export DXVK_LOG_LEVEL=info DXVK_LOG_PATH="$PWD"
+          export DXVK_LOG_LEVEL=debug DXVK_LOG_PATH="$PWD"
+          export LD_PRELOAD="$PWD/libthrowlog.so"
           set +e
           timeout 120 ./clear_test ./libdxvk_d3d9.so ./libtfdsdl.so 2>&1 | tee test.log
           echo "exit: ${PIPESTATUS[0]}" | tee -a test.log
