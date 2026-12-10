@@ -1,0 +1,204 @@
+name: DXVK Android build
+
+# Builds (1) DXVK-native d3d9 for Android arm64 and (2) a tiny SDL2 stand-in that gives DXVK an Android Vulkan surface.
+# Open-source code only: no game files, no secrets. Output: artifact "dxvk-android".
+on:
+  workflow_dispatch:
+    inputs:
+      api:
+        description: "Android API level for the toolchain"
+        required: false
+        default: "29"
+
+env:
+  DXVK_COMMIT: 4e89ac3885be2362e8a4b5721487e63050b15d38
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Tools
+        run: |
+          for i in 1 2 3 4 5; do sudo apt-get update -o Acquire::Retries=5 && break; echo "apt update failed (try $i), retrying"; sleep 20; done
+          for i in 1 2 3; do sudo apt-get install -y -qq ninja-build glslang-tools pkg-config file && break; echo "apt install failed (try $i)"; sleep 20; sudo apt-get update; done
+          python3 -m pip install --quiet meson
+          meson --version; echo "NDK: $ANDROID_NDK_LATEST_HOME"
+
+      - name: Get DXVK (pinned commit) and SDL2 headers
+        run: |
+          mkdir -p out
+          git init -q dxvk && cd dxvk
+          git remote add origin https://github.com/doitsujin/dxvk
+          git fetch --depth 1 origin "$DXVK_COMMIT"
+          git checkout -q FETCH_HEAD
+          git submodule update --init --recursive --depth 1
+          git log -1 --format='%H %cd %s' | tee ../out/dxvk-commit.txt
+          cd ..
+          git clone --depth 1 --branch release-2.30.9 https://github.com/libsdl-org/SDL.git SDL
+          mkdir -p sdlinc && ln -sfn "$PWD/SDL/include" sdlinc/SDL2
+
+      - name: Patch DXVK to load our shim library
+        run: |
+          cd dxvk
+          grep -rn "libSDL2-2.0.so" src | tee ../out/patch-sites-before.txt
+          grep -rl "libSDL2-2.0.so.0" src | xargs sed -i 's/libSDL2-2.0.so.0/libtfdsdl.so/g'
+          grep -rn "libtfdsdl.so" src | tee ../out/patch-sites-after.txt
+          [ -s ../out/patch-sites-after.txt ] || { echo "PATCH FAILED: no SDL library name found"; exit 1; }
+
+      - name: Cross file
+        run: |
+          TC="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          API="${{ inputs.api }}"
+          mkdir -p "$HOME/fakepc"
+          printf 'Name: sdl2\nDescription: headers only\nVersion: 2.30.9\nCflags: -I%s/sdlinc -I%s/sdlinc/SDL2\nLibs:\n' "$PWD" "$PWD" > "$HOME/fakepc/sdl2.pc"
+          cat > cross.txt <<EOT
+          [binaries]
+          c = '$TC/aarch64-linux-android${API}-clang'
+          cpp = '$TC/aarch64-linux-android${API}-clang++'
+          ar = '$TC/llvm-ar'
+          strip = '$TC/llvm-strip'
+          pkg-config = 'pkg-config'
+          [host_machine]
+          system = 'android'
+          cpu_family = 'aarch64'
+          cpu = 'aarch64'
+          endian = 'little'
+          [built-in options]
+          pkg_config_path = ['$HOME/fakepc']
+          b_lundef = false
+          EOT
+          echo "TC=$TC" >> "$GITHUB_ENV"; echo "API=$API" >> "$GITHUB_ENV"
+
+      - name: Build DXVK d3d9
+        run: |
+          cd dxvk
+          meson setup --cross-file ../cross.txt --buildtype release -Denable_d3d10=false -Denable_d3d11=false -Dnative_sdl2=enabled build > ../out/configure.log 2>&1 || { tail -40 ../out/configure.log; exit 1; }
+          ninja -C build -j4 src/d3d9/libdxvk_d3d9.so > ../out/build.log 2>&1 || { grep -E "error|FAILED" ../out/build.log | head -40; exit 1; }
+          cp build/src/d3d9/libdxvk_d3d9.so ../out/libdxvk_d3d9.so
+
+      - name: Build SDL shim
+        run: |
+          cat > sdlshim.c <<'EOSHIM'
+          /* Minimal SDL2 stand-in for DXVK-native's SDL2 WSI on Android. Only the 16 SDL functions DXVK loads.
+           * The "window" is one global object wrapping an ANativeWindow; the host app hands it over with TFD_SDL_SetNativeWindow(). */
+          #include <android/native_window.h>
+          #include <dlfcn.h>
+          #include <stdint.h>
+          #include <stdio.h>
+          #include <string.h>
+
+          #define EXPORT __attribute__((visibility("default")))
+          typedef struct { uint32_t format; int w, h, refresh_rate; void *driverdata; } SDL_DisplayMode;
+          typedef struct { int x, y, w, h; } SDL_Rect;
+          typedef struct { ANativeWindow *win; int w, h; } tfd_window;
+
+          static tfd_window g_win = { 0, 1280, 720 };
+          static char g_err[160] = "";
+
+          static void refresh(tfd_window *w) {
+              if (!w) w = &g_win;
+              if (w->win) { int a = ANativeWindow_getWidth(w->win), b = ANativeWindow_getHeight(w->win); if (a > 0 && b > 0) { w->w = a; w->h = b; } }
+          }
+          static void fill_mode(SDL_DisplayMode *m) {
+              refresh(&g_win);
+              m->format = 0x16161804u; /* SDL_PIXELFORMAT_RGB888 */
+              m->w = g_win.w; m->h = g_win.h; m->refresh_rate = 60; m->driverdata = 0;
+          }
+
+          /* ---- host side API ---- */
+          EXPORT void *TFD_SDL_SetNativeWindow(ANativeWindow *w) { g_win.win = w; refresh(&g_win); return &g_win; }
+          EXPORT void *TFD_SDL_GetWindow(void) { return &g_win; }
+          EXPORT void TFD_SDL_SetSize(int w, int h) { if (!g_win.win && w > 0 && h > 0) { g_win.w = w; g_win.h = h; } }
+
+          /* ---- SDL2 API used by DXVK ---- */
+          EXPORT const char *SDL_GetError(void) { return g_err; }
+
+          EXPORT int SDL_Vulkan_LoadLibrary(const char *path) { (void)path; return 0; }
+
+          EXPORT int SDL_Vulkan_GetInstanceExtensions(void *window, unsigned int *count, const char **names) {
+              static const char *ext[2] = { "VK_KHR_surface", "VK_KHR_android_surface" };
+              (void)window;
+              if (!count) return 0;
+              if (!names) { *count = 2; return 1; }
+              unsigned int n = *count < 2 ? *count : 2;
+              for (unsigned int i = 0; i < n; i++) names[i] = ext[i];
+              *count = n;
+              return n == 2;
+          }
+
+          typedef int32_t (*PFN_vkCreateAndroidSurfaceKHR)(void *, const void *, const void *, uint64_t *);
+          typedef void *(*PFN_vkGetInstanceProcAddr)(void *, const char *);
+          EXPORT int SDL_Vulkan_CreateSurface(void *window, void *instance, uint64_t *surface) {
+              tfd_window *w = window ? (tfd_window *)window : &g_win;
+              if (!w->win) { snprintf(g_err, sizeof g_err, "no ANativeWindow set"); return 0; }
+              void *lib = dlopen("libvulkan.so", RTLD_NOW);
+              if (!lib) { snprintf(g_err, sizeof g_err, "libvulkan.so not found"); return 0; }
+              PFN_vkGetInstanceProcAddr gipa = (PFN_vkGetInstanceProcAddr)dlsym(lib, "vkGetInstanceProcAddr");
+              PFN_vkCreateAndroidSurfaceKHR create = gipa ? (PFN_vkCreateAndroidSurfaceKHR)gipa(instance, "vkCreateAndroidSurfaceKHR") : 0;
+              if (!create) { snprintf(g_err, sizeof g_err, "vkCreateAndroidSurfaceKHR missing (extension not enabled?)"); return 0; }
+              struct { int32_t sType; const void *pNext; uint32_t flags; ANativeWindow *window; } ci = { 1000008000, 0, 0, w->win };
+              int32_t r = create(instance, &ci, 0, surface);
+              if (r != 0) { snprintf(g_err, sizeof g_err, "vkCreateAndroidSurfaceKHR failed (%d)", (int)r); return 0; }
+              return 1;
+          }
+
+          EXPORT void SDL_GetWindowSize(void *window, int *w, int *h) {
+              tfd_window *t = window ? (tfd_window *)window : &g_win; refresh(t);
+              if (w) *w = t->w;
+              if (h) *h = t->h;
+          }
+          EXPORT void SDL_SetWindowSize(void *window, int w, int h) { (void)window; (void)w; (void)h; }
+          EXPORT uint32_t SDL_GetWindowFlags(void *window) { (void)window; return 0x10000605u; } /* VULKAN|MOUSE_FOCUS|INPUT_FOCUS|SHOWN|FULLSCREEN */
+          EXPORT int SDL_GetWindowDisplayIndex(void *window) { (void)window; return 0; }
+          EXPORT int SDL_SetWindowFullscreen(void *window, uint32_t flags) { (void)window; (void)flags; return 0; }
+          EXPORT int SDL_SetWindowDisplayMode(void *window, const SDL_DisplayMode *mode) { (void)window; (void)mode; return 0; }
+
+          EXPORT int SDL_GetNumVideoDisplays(void) { return 1; }
+          EXPORT int SDL_GetDisplayBounds(int idx, SDL_Rect *r) {
+              if (idx != 0 || !r) { snprintf(g_err, sizeof g_err, "bad display"); return -1; }
+              refresh(&g_win); r->x = 0; r->y = 0; r->w = g_win.w; r->h = g_win.h; return 0;
+          }
+          EXPORT int SDL_GetDisplayMode(int idx, int mode, SDL_DisplayMode *m) {
+              if (idx != 0 || mode != 0 || !m) { snprintf(g_err, sizeof g_err, "bad display mode index"); return -1; }
+              fill_mode(m); return 0;
+          }
+          EXPORT int SDL_GetCurrentDisplayMode(int idx, SDL_DisplayMode *m) {
+              if (idx != 0 || !m) { snprintf(g_err, sizeof g_err, "bad display"); return -1; }
+              fill_mode(m); return 0;
+          }
+          EXPORT int SDL_GetDesktopDisplayMode(int idx, SDL_DisplayMode *m) { return SDL_GetCurrentDisplayMode(idx, m); }
+          EXPORT SDL_DisplayMode *SDL_GetClosestDisplayMode(int idx, const SDL_DisplayMode *want, SDL_DisplayMode *closest) {
+              if (idx != 0 || !closest) return 0;
+              fill_mode(closest);
+              if (want && want->w > 0 && want->h > 0) { closest->w = want->w; closest->h = want->h; }
+              return closest;
+          }
+          EOSHIM
+          "$TC/aarch64-linux-android${API}-clang" -shared -fPIC -O2 -Wall -o out/libtfdsdl.so sdlshim.c -landroid -ldl -Wl,-soname,libtfdsdl.so
+          cp sdlshim.c out/sdlshim.c
+
+      - name: Verify
+        run: |
+          set -x
+          cd out
+          "$TC/llvm-strip" --strip-debug libdxvk_d3d9.so libtfdsdl.so
+          ls -l libdxvk_d3d9.so libtfdsdl.so
+          file libdxvk_d3d9.so libtfdsdl.so
+          # every SDL function DXVK looks up must be exported by the shim
+          strings -a libdxvk_d3d9.so | grep -E '^SDL_[A-Za-z0-9_]+$' | sort -u > need.txt
+          "$TC/llvm-nm" -D --defined-only libtfdsdl.so | awk '$2=="T"{print $3}' | sort -u > have.txt
+          cat need.txt | wc -l
+          comm -23 need.txt have.txt > missing.txt
+          echo "missing SDL functions:"; cat missing.txt
+          [ ! -s missing.txt ] || { echo "SHIM INCOMPLETE"; exit 1; }
+          "$TC/llvm-readelf" -d libdxvk_d3d9.so | grep -E 'NEEDED|SONAME' || true
+          "$TC/llvm-readelf" -d libtfdsdl.so | grep -E 'NEEDED|SONAME' || true
+          "$TC/llvm-nm" -D --defined-only libdxvk_d3d9.so | grep -E ' T Direct3DCreate9' || true
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: dxvk-android
+          path: out
+          retention-days: 7
