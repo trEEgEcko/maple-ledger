@@ -273,6 +273,7 @@ jobs:
           cd out
           export LD_LIBRARY_PATH="$PWD"
           export DXVK_LOG_LEVEL=debug DXVK_LOG_PATH="$PWD"
+          export DXVK_WSI_DRIVER=SDL2
           export LD_PRELOAD="$PWD/libthrowlog.so"
           set +e
           timeout 120 ./clear_test ./libdxvk_d3d9.so ./libtfdsdl.so 2>&1 | tee test.log
@@ -288,7 +289,7 @@ jobs:
           set pagination off
           set breakpoint pending on
           set print frame-arguments scalars
-          break *__cxa_throw
+          break __cxa_throw
           commands
             silent
             printf "=== C++ throw ===\n"
@@ -303,7 +304,7 @@ jobs:
           printf "=== final backtrace ===\n"
           bt 25
           EOG
-          export LD_LIBRARY_PATH="$PWD" DXVK_LOG_LEVEL=debug DXVK_LOG_PATH="$PWD"
+          export LD_LIBRARY_PATH="$PWD" DXVK_LOG_LEVEL=debug DXVK_LOG_PATH="$PWD" DXVK_WSI_DRIVER=SDL2
           unset LD_PRELOAD
           timeout 240 gdb -batch -x gdbcmds --args ./clear_test ./libdxvk_d3d9.so ./libtfdsdl.so > gdb.log 2>&1 || true
           tail -80 gdb.log
