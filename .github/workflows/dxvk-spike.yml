@@ -1,0 +1,93 @@
+name: DXVK Android spike
+
+# Feasibility test only: can DXVK-native's d3d9 be cross-compiled with the Android NDK for arm64?
+# No game files, no secrets. Output is a plain artifact "spike-out" (build log + the .so if it builds).
+on:
+  workflow_dispatch:
+    inputs:
+      dxvk_ref:
+        description: "DXVK git ref (branch or tag). Empty = default branch"
+        required: false
+        default: ""
+      api:
+        description: "Android API level for the toolchain"
+        required: false
+        default: "29"
+
+jobs:
+  spike:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Tools
+        run: |
+          set -x
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ninja-build glslang-tools libsdl2-dev pkg-config file
+          python3 -m pip install --quiet meson
+          meson --version; ninja --version; (glslang --version || glslangValidator --version) | head -2
+          echo "NDK: $ANDROID_NDK_LATEST_HOME"; ls "$ANDROID_NDK_LATEST_HOME" | head -3
+
+      - name: Get DXVK
+        run: |
+          mkdir -p out
+          REF="${{ inputs.dxvk_ref }}"
+          if [ -n "$REF" ]; then git clone --depth 1 --branch "$REF" --recurse-submodules --shallow-submodules https://github.com/doitsujin/dxvk dxvk;
+          else git clone --depth 1 --recurse-submodules --shallow-submodules https://github.com/doitsujin/dxvk dxvk; fi
+          cd dxvk && git log -1 --format='%H %cd %s' | tee ../out/dxvk-commit.txt
+          ls include; ls include/native 2>/dev/null | head
+
+      - name: Cross file and fake SDL2 pkg-config
+        run: |
+          set -x
+          TC="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          API="${{ inputs.api }}"
+          mkdir -p "$HOME/fakepc"
+          printf 'Name: sdl2\nDescription: headers only (spike)\nVersion: 2.30.0\nCflags: -I/usr/include/SDL2\nLibs:\n' > "$HOME/fakepc/sdl2.pc"
+          cat > cross.txt <<EOT
+          [binaries]
+          c = '$TC/aarch64-linux-android${API}-clang'
+          cpp = '$TC/aarch64-linux-android${API}-clang++'
+          ar = '$TC/llvm-ar'
+          strip = '$TC/llvm-strip'
+          pkg-config = 'pkg-config'
+          [host_machine]
+          system = 'android'
+          cpu_family = 'aarch64'
+          cpu = 'aarch64'
+          endian = 'little'
+          [built-in options]
+          pkg_config_path = ['$HOME/fakepc']
+          b_lundef = false
+          EOT
+          sed -i 's/^          //' cross.txt
+          cat cross.txt
+
+      - name: Configure
+        continue-on-error: true
+        run: |
+          cd dxvk
+          meson setup --cross-file ../cross.txt --buildtype release -Denable_tests=false -Denable_d3d10=false -Denable_d3d11=false -Dnative_sdl2=enabled build > ../out/configure.log 2>&1 || { echo "CONFIGURE FAILED"; tail -40 ../out/configure.log; exit 1; }
+          tail -25 ../out/configure.log
+
+      - name: Build
+        continue-on-error: true
+        run: |
+          cd dxvk
+          ninja -C build -j4 > ../out/build.log 2>&1 || { echo "BUILD FAILED"; grep -E "error|FAILED" ../out/build.log | head -40; exit 1; }
+          tail -5 ../out/build.log
+
+      - name: Inspect result
+        if: always()
+        run: |
+          cd dxvk
+          find build -name '*.so' | tee ../out/so-list.txt
+          for f in $(find build -name 'libdxvk_d3d9*.so'); do cp "$f" ../out/; file "$f"; readelf -d "$f" | grep NEEDED || true; done
+          ls -lh ../out
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: spike-out
+          path: out
+          retention-days: 3
