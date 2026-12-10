@@ -16,7 +16,7 @@ jobs:
       - name: Tools and software Vulkan
         run: |
           for i in 1 2 3 4 5; do sudo apt-get update -o Acquire::Retries=5 && break; echo "apt update failed (try $i), retrying"; sleep 20; done
-          for i in 1 2 3; do sudo apt-get install -y -qq ninja-build glslang-tools pkg-config libsdl2-dev libvulkan-dev libvulkan1 mesa-vulkan-drivers vulkan-tools && break; echo "apt install failed (try $i)"; sleep 20; sudo apt-get update; done
+          for i in 1 2 3; do sudo apt-get install -y -qq ninja-build glslang-tools pkg-config libsdl2-dev libvulkan-dev libvulkan1 mesa-vulkan-drivers vulkan-tools gdb binutils && break; echo "apt install failed (try $i)"; sleep 20; sudo apt-get update; done
           python3 -m pip install --quiet meson
           mkdir -p out
           vulkaninfo --summary 2>&1 | tee out/vulkaninfo.txt | head -40
@@ -279,6 +279,35 @@ jobs:
           echo "exit: ${PIPESTATUS[0]}" | tee -a test.log
           ls -la; tail -30 *_d3d9.log 2>/dev/null || true
           exit 0
+
+      - name: Debug with gdb (shows the exception)
+        if: always()
+        run: |
+          cd out
+          cat > gdbcmds <<'EOG'
+          set pagination off
+          set breakpoint pending on
+          set print frame-arguments scalars
+          break *__cxa_throw
+          commands
+            silent
+            printf "=== C++ throw ===\n"
+            printf "type: "
+            x/s *(char**)($rsi+8)
+            printf "message (if DxvkError): "
+            x/s *(char**)$rdi
+            bt 14
+            continue
+          end
+          run
+          printf "=== final backtrace ===\n"
+          bt 25
+          EOG
+          export LD_LIBRARY_PATH="$PWD" DXVK_LOG_LEVEL=debug DXVK_LOG_PATH="$PWD"
+          unset LD_PRELOAD
+          timeout 240 gdb -batch -x gdbcmds --args ./clear_test ./libdxvk_d3d9.so ./libtfdsdl.so > gdb.log 2>&1 || true
+          tail -80 gdb.log
+          nm -D --defined-only libdxvk_d3d9.so | grep -c ' T ' || true
 
       - uses: actions/upload-artifact@v4
         if: always()
