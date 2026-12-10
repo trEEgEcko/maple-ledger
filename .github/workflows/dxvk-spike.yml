@@ -67,7 +67,18 @@ jobs:
         continue-on-error: true
         run: |
           cd dxvk
-          meson setup --cross-file ../cross.txt --buildtype release -Denable_tests=false -Denable_d3d10=false -Denable_d3d11=false -Dnative_sdl2=enabled build > ../out/configure.log 2>&1 || { echo "CONFIGURE FAILED"; tail -40 ../out/configure.log; exit 1; }
+          cp meson.options ../out/ 2>/dev/null || cp meson_options.txt ../out/ 2>/dev/null || true
+          OPTS="-Denable_d3d10=false -Denable_d3d11=false -Denable_tests=false -Dnative_sdl2=enabled"
+          for try in 1 2 3 4 5 6; do
+            rm -rf build
+            echo "try $try: meson setup $OPTS" >> ../out/configure.log
+            if meson setup --cross-file ../cross.txt --buildtype release $OPTS build >> ../out/configure.log 2>&1; then echo "CONFIGURE OK"; break; fi
+            BAD=$(grep -oE 'Unknown option: "[a-z0-9_]+"' ../out/configure.log | tail -1 | sed -E 's/.*"([a-z0-9_]+)"/\1/')
+            [ -z "$BAD" ] && { echo "CONFIGURE FAILED (not an unknown option)"; tail -40 ../out/configure.log; exit 1; }
+            echo "dropping unknown option $BAD"
+            OPTS=$(echo "$OPTS" | tr ' ' '\n' | grep -v "^-D$BAD=" | tr '\n' ' ')
+          done
+          [ -f build/build.ninja ] || { echo "CONFIGURE FAILED"; tail -40 ../out/configure.log; exit 1; }
           tail -25 ../out/configure.log
 
       - name: Build
