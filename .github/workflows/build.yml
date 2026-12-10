@@ -338,7 +338,7 @@ jobs:
           set +x
           rm -f obj/*.err
           OBJ=""; [ "${{ inputs.include_obj }}" = "true" ] && OBJ="obj"
-          tar -czf bundle.tar.gz $OBJ out/summary.txt out/unimplemented.txt out/compile-errors.txt out/lift.log out/pe.json out/functions.json out/dedupe.txt out/link-summary.txt out/undefined.txt out/undefined_final.txt out/duplicates.txt out/link.err out/rt-compile.err out/py.err out/run.log out/focus.txt out/libtfd.so 2>/dev/null || true
+          tar -czf bundle.tar.gz $OBJ out/summary.txt out/unimplemented.txt out/compile-errors.txt out/lift.log out/pe.json out/functions.json out/dedupe.txt out/link-summary.txt out/undefined.txt out/undefined_final.txt out/duplicates.txt out/link.err out/rt-compile.err out/py.err out/run.log out/focus.txt out/libtfd.so out/tex 2>/dev/null || true
           openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -in bundle.tar.gz -out bundle.enc -pass env:ENC_PASS
           rm -f bundle.tar.gz
           ls -lh bundle.enc | awk '{print "bundle size:", $5}'
