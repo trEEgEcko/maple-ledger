@@ -43,7 +43,9 @@ jobs:
           TC="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
           API="${{ inputs.api }}"
           mkdir -p "$HOME/fakepc"
-          printf 'Name: sdl2\nDescription: headers only (spike)\nVersion: 2.30.0\nCflags: -I/usr/include/SDL2\nLibs:\n' > "$HOME/fakepc/sdl2.pc"
+          git clone --depth 1 --branch release-2.30.9 https://github.com/libsdl-org/SDL.git "$HOME/SDL"
+          mkdir -p "$HOME/sdlinc" && ln -sfn "$HOME/SDL/include" "$HOME/sdlinc/SDL2"
+          printf 'Name: sdl2\nDescription: headers only (spike)\nVersion: 2.30.9\nCflags: -I%s/sdlinc -I%s/sdlinc/SDL2\nLibs:\n' "$HOME" "$HOME" > "$HOME/fakepc/sdl2.pc"
           cat > cross.txt <<EOT
           [binaries]
           c = '$TC/aarch64-linux-android${API}-clang'
@@ -85,7 +87,7 @@ jobs:
         continue-on-error: true
         run: |
           cd dxvk
-          ninja -C build -j4 > ../out/build.log 2>&1 || { echo "BUILD FAILED"; grep -E "error|FAILED" ../out/build.log | head -40; exit 1; }
+          ninja -C build -j4 -k 0 > ../out/build.log 2>&1 || { echo "BUILD FAILED"; grep -E "error|FAILED" ../out/build.log | head -40; exit 1; }
           tail -5 ../out/build.log
 
       - name: Inspect result
