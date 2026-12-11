@@ -8,7 +8,7 @@ on:
         default: "android"
       opt:
         description: "Optimization flag"
-        default: "-O0"
+        default: "-Os"
       focus:
         description: "Guest function addresses (hex, space separated) to disassemble into the bundle (out/focus.txt)"
         default: "7A1800 484710 76D210 7677E0 76C210 79E197 7AB7E0 741F90 75D8B0 75D120"
@@ -72,6 +72,14 @@ jobs:
           python3 gfx/patch_gfx.py runtime/tfd_runtime.c || { echo "gfx patch failed: runtime differs from expected"; exit 1; }
           echo "GFXFLAG=-DTFD_REAL_D3D9" >> "$GITHUB_ENV"
           echo "real D3D9 glue applied"
+
+      - name: Android arm64 context-switch shim (bionic has no ucontext)
+        if: ${{ inputs.target == 'android' }}
+        run: |
+          test -f gfx/tfd_ctx_arm64.inc || { echo "Missing gfx/tfd_ctx_arm64.inc in the repo"; exit 1; }
+          cp gfx/tfd_ctx_arm64.inc runtime/
+          grep -q 'tfd_ctx_arm64.inc' runtime/tfd_runtime.c || sed -i 's|^#include <ucontext.h>|#include <ucontext.h>\n#include "tfd_ctx_arm64.inc"|' runtime/tfd_runtime.c
+          grep -n 'tfd_ctx_arm64.inc' runtime/tfd_runtime.c
 
       - name: Prepare tools
         run: |
