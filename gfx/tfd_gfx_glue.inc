@@ -1,0 +1,102 @@
+/* tfd_gfx_glue.inc - real D3D9 backend glue for tfd_runtime.c (build with -DTFD_REAL_D3D9, link -ldl).
+ * Included just before d3d_trampoline(). Uses: L, A, MEM32, galloc, g_esp, g_eax, g_arena, ARENA_SIZE,
+ * D3D_VA_BASE, D3D_NMETH, g_d3d_idx. The backend is libdxvk_android.so (DXVK + bridge); the host
+ * (Java/native glue) must already have set the window + Vulkan loader on it. */
+#include <dlfcn.h>
+typedef struct {
+    int (*init)(void *, uint64_t, uint32_t (*)(uint32_t), void (*)(uint32_t), void *(*)(void));
+    uint32_t (*create)(uint32_t);
+    uint32_t (*call)(uint32_t, const uint32_t *, uint32_t *, int *);
+    uint32_t (*d3dx)(uint32_t, const uint32_t *, uint32_t *, int *);
+    const char *(*last_error)(void);
+    void *(*window_handle)(void);
+} tfd_gfx_t;
+static tfd_gfx_t gfx;
+static int gfx_state;   /* 0 = not tried, 1 = ready, -1 = failed */
+
+/* guest heap with free lists: the bridge allocates/releases lock staging buffers constantly */
+static uint32_t gfx_free_list[32];
+static uint32_t gfx_alloc(uint32_t n) {
+    uint32_t sz = 32, c = 5;
+    while (sz < n + 16u) { sz <<= 1; c++; }
+    if (gfx_free_list[c]) { uint32_t p = gfx_free_list[c]; gfx_free_list[c] = MEM32(p); return p; }
+    uint32_t b = galloc(sz);
+    MEM32(b) = c;
+    return b + 16u;
+}
+static void gfx_release(uint32_t p) {
+    if (!p) return;
+    uint32_t c = MEM32(p - 16u);
+    if (c < 5 || c > 31) return;
+    MEM32(p) = gfx_free_list[c];
+    gfx_free_list[c] = p;
+}
+static int gfx_init(void) {
+    if (gfx_state) return gfx_state > 0;
+    gfx_state = -1;
+    const char *path = getenv("TFD_GFX_LIB"); if (!path) path = "libdxvk_android.so";
+    void *h = dlopen(path, RTLD_NOW);
+    if (!h) { L("[gfx] dlopen(%s) failed: %s", path, dlerror()); return 0; }
+    *(void **)&gfx.init = dlsym(h, "tfd_gfx_init");
+    *(void **)&gfx.create = dlsym(h, "tfd_gfx_create");
+    *(void **)&gfx.call = dlsym(h, "tfd_gfx_call");
+    *(void **)&gfx.d3dx = dlsym(h, "tfd_gfx_d3dx");
+    *(void **)&gfx.last_error = dlsym(h, "tfd_gfx_last_error");
+    *(void **)&gfx.window_handle = dlsym(h, "dxvkAndroidGetWindowHandle");
+    if (!gfx.init || !gfx.create || !gfx.call || !gfx.d3dx || !gfx.last_error) { L("[gfx] backend exports missing"); return 0; }
+    if (!gfx.init(g_arena, ARENA_SIZE, gfx_alloc, gfx_release, gfx.window_handle)) { L("[gfx] init failed: %s", gfx.last_error()); return 0; }
+    gfx_state = 1;
+    L("[gfx] backend ready (%s)", path);
+    return 1;
+}
+static uint32_t gfx_do(uint32_t va, const uint32_t *args, uint32_t *argc) {
+    int fatal = 0; *argc = 0;
+    uint32_t r = gfx.call(va, args, argc, &fatal);
+    if (fatal) { L("[gfx] FATAL at 0x%08X from 0x%08X: %s", va, g_cur_func, gfx.last_error()); _exit(98); }
+    return r;
+}
+/* returns 1 when it handled the call (always, in real mode) */
+static int tfd_real_trampoline(void) {
+    uint32_t args[16], argc = 0;
+    if (gfx_state <= 0) { L("[gfx] method call without backend (idx %u)", g_d3d_idx); g_eax = 0; g_esp += 4; return 1; }
+    for (int i = 0; i < 16; i++) args[i] = A(i);
+    g_eax = gfx_do(D3D_VA_BASE + g_d3d_idx * 8u, args, &argc);
+    g_esp += 4 + 4u * argc;
+    return 1;
+}
+static uint32_t tfd_real_create(uint32_t sdk) {
+    if (!gfx_init()) return 0;
+    uint32_t r = gfx.create(sdk);
+    L("[gfx] Direct3DCreate9(%u) -> 0x%08X", sdk, r);
+    return r;
+}
+#define GFX_VA(kind, method) (D3D_VA_BASE + ((kind) * D3D_NMETH + (method)) * 8u)
+/* D3DXCreateTexture(dev,w,h,mips,usage,fmt,pool,ppTex) -> Device::CreateTexture */
+static uint32_t tfd_real_d3dx_texture(void) {
+    if (gfx_state <= 0 && !gfx_init()) return 0x8876086Cu;
+    uint32_t a[10] = {0}, argc = 0;
+    uint32_t mips = A(3), fmt = A(5), pool = A(6);
+    a[0] = A(0); a[1] = A(1); a[2] = A(2);
+    a[3] = (mips == 0xFFFFFFFFu) ? 0 : mips;
+    a[4] = A(4);
+    a[5] = (fmt == 0 || fmt == 0xFFFFFFFFu) ? 21u : fmt;
+    a[6] = (pool == 0xFFFFFFFFu) ? 1u : pool;
+    a[7] = A(7); a[8] = 0;
+    return gfx_do(GFX_VA(2, 23), a, &argc);
+}
+static uint32_t tfd_real_d3dx_tex_mem(void) {          /* 15 args, bridge op 6 */
+    if (gfx_state <= 0 && !gfx_init()) return 0x8876086Cu;
+    uint32_t a[16] = {0}, argc = 0; int fatal = 0;
+    for (int i = 0; i < 15; i++) a[i] = A(i);
+    uint32_t r = gfx.d3dx(6, a, &argc, &fatal);
+    if (fatal) { L("[gfx] D3DX tex FATAL: %s", gfx.last_error()); _exit(98); }
+    return r;
+}
+static uint32_t tfd_real_d3dx_cube_mem(void) {         /* 14 args; bridge op 7 takes (dev,data,size,ppCube) */
+    if (gfx_state <= 0 && !gfx_init()) return 0x8876086Cu;
+    uint32_t a[16] = {0}, argc = 0; int fatal = 0;
+    a[0] = A(0); a[1] = A(1); a[2] = A(2); a[3] = A(13);
+    uint32_t r = gfx.d3dx(7, a, &argc, &fatal);
+    if (fatal) { L("[gfx] D3DX cube FATAL: %s", gfx.last_error()); _exit(98); }
+    return r;
+}
