@@ -205,6 +205,8 @@ jobs:
           LF="$F -shared -Wl,--no-undefined -Wl,-z,max-page-size=16384 -Wl,--exclude-libs,ALL -static-libstdc++"
           $B/clang++ $LF -Wl,-soname,libhook_impl.so $O/hook.o $O/liblinkernsbypass.a -landroid -llog -ldl -o $O/libhook_impl.so
           $B/clang++ $LF -Wl,-soname,libadrenotools.so $O/bc.o $O/driver.o $O/liblinkernsbypass.a -landroid -llog -ldl -o $O/libadrenotools.so
+          $B/clang $F -std=c11 -fvisibility=hidden -c $S/src/hook/main_hook.c -o $O/main_hook.o
+          $B/clang++ $LF -Wl,-soname,libmain_hook.so $O/main_hook.o -L$O -lhook_impl -Wl,-z,global -landroid -llog -ldl -o $O/libmain_hook.so
           ls -la $O/*.so
 
       - name: Write probe sources
@@ -469,7 +471,7 @@ jobs:
           $B/clang++ --target=aarch64-linux-android29 -std=c++17 -O2 -fPIC -shared -static-libstdc++ -Wl,-z,max-page-size=16384 \
             probe/probe.cpp -landroid -llog -ldl -o apk/lib/arm64-v8a/libtfdprobe.so
           $B/llvm-strip --strip-unneeded -o apk/lib/arm64-v8a/libdxvk_android.so work/dxvk-arm64-v8a/libdxvk_android.so
-          cp work/adrenotools/libadrenotools.so work/adrenotools/libhook_impl.so apk/lib/arm64-v8a/
+          cp work/adrenotools/libadrenotools.so work/adrenotools/libhook_impl.so work/adrenotools/libmain_hook.so apk/lib/arm64-v8a/
           if [ -f drv/libvulkan_turnip.so ]; then cp drv/libvulkan_turnip.so apk/lib/arm64-v8a/; fi
           javac -Xlint:-options -source 8 -target 8 -cp "$JAR" -d apk/classes probe/java/com/treegecko/tfdprobe/MainActivity.java
           "$BT/d8" --lib "$JAR" --min-api 29 --output apk/dex $(find apk/classes -name '*.class')
