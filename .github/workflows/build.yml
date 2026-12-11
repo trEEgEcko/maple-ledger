@@ -5,7 +5,7 @@ on:
     inputs:
       target:
         description: "android (NDK arm64) or x86 (gcc)"
-        default: "x86"
+        default: "android"
       opt:
         description: "Optimization flag"
         default: "-O0"
@@ -23,7 +23,7 @@ on:
         default: "false"
       gfx:
         description: "true = real D3D9 backend glue (android target only; needs gfx/ folder in repo)"
-        default: "false"
+        default: "true"
 
 permissions:
   contents: read
