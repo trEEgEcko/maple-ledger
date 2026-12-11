@@ -631,3 +631,4 @@ jobs:
             build.log
             work/dxvk-arm64-v8a/dxvk-build-summary.json
           if-no-files-found: warn
+          retention-days: 30
