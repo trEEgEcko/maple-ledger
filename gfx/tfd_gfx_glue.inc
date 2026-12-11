@@ -100,3 +100,10 @@ static uint32_t tfd_real_d3dx_cube_mem(void) {         /* 14 args; bridge op 7 t
     if (fatal) { L("[gfx] D3DX cube FATAL: %s", gfx.last_error()); _exit(98); }
     return r;
 }
+
+/* real controller state, fed by the Android host (touch overlay / gamepad) through tfd_pad_set() */
+typedef struct { volatile uint32_t buttons, lt, rt; volatile int32_t lx, ly, rx, ry; } tfd_pad_t;
+static tfd_pad_t g_pad;
+void tfd_pad_set(uint32_t buttons, uint32_t lt, uint32_t rt, int32_t lx, int32_t ly, int32_t rx, int32_t ry) {
+    g_pad.buttons = buttons; g_pad.lt = lt; g_pad.rt = rt; g_pad.lx = lx; g_pad.ly = ly; g_pad.rx = rx; g_pad.ry = ry;
+}
