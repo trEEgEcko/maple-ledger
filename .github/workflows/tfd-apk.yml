@@ -69,7 +69,7 @@ jobs:
           #include <cstdint>
           #include <string>
 
-          static std::string g_native, g_files, g_game;
+          static std::string g_native, g_files, g_game, g_logdir;
           static ANativeWindow *g_win;
           static bool g_started;
 
@@ -120,10 +120,24 @@ jobs:
             L("window %dx%d", W, H);
             setwin(g_win); setsize(W, H);
 
+            // optional overrides: /storage/emulated/0/TFD-Recomp/config.txt with KEY=VALUE lines (e.g. DXVK_HUD=0)
+            {
+              FILE *cf = fopen((g_logdir + "/config.txt").c_str(), "r");
+              if (cf) {
+                char ln[512];
+                while (fgets(ln, sizeof ln, cf)) {
+                  char *eq = strchr(ln, '='); if (!eq || ln[0] == '#') continue;
+                  *eq = 0; char *v = eq + 1; v[strcspn(v, "\r\n")] = 0;
+                  setenv(ln, v, 1); L("config: %s=%s", ln, v);
+                }
+                fclose(cf);
+              }
+            }
             setenv("TFD_ROOT", g_game.c_str(), 1);
             setenv("TFD_GFX_LIB", dx.c_str(), 1);
-            setenv("DXVK_LOG_LEVEL", "warn", 1);
-            setenv("DXVK_LOG_PATH", g_files.c_str(), 1);
+            setenv("DXVK_LOG_LEVEL", "info", 0);
+            setenv("DXVK_HUD", "fps,drawcalls,pipelines,compiler,version", 0);
+            setenv("DXVK_LOG_PATH", g_logdir.c_str(), 1);
             setenv("DXVK_STATE_CACHE_PATH", g_files.c_str(), 1);
             setenv("XDG_CACHE_HOME", g_files.c_str(), 1);
             if (chdir(g_files.c_str()) != 0) L("chdir(%s) failed", g_files.c_str());
@@ -142,13 +156,13 @@ jobs:
             return nullptr;
           }
 
-          extern "C" JNIEXPORT void JNICALL Java_com_treegecko_tfd_MainActivity_nativeStart(JNIEnv *env, jobject, jobject surface, jstring jn, jstring jf, jstring jg) {
+          extern "C" JNIEXPORT void JNICALL Java_com_treegecko_tfd_MainActivity_nativeStart(JNIEnv *env, jobject, jobject surface, jstring jn, jstring jf, jstring jg, jstring jl) {
             if (g_started) return;
             g_started = true;
             auto get = [&](jstring s) { const char *c = env->GetStringUTFChars(s, nullptr); std::string r = c; env->ReleaseStringUTFChars(s, c); return r; };
-            g_native = get(jn); g_files = get(jf); g_game = get(jg);
+            g_native = get(jn); g_files = get(jf); g_game = get(jg); g_logdir = get(jl);
             g_win = ANativeWindow_fromSurface(env, surface);
-            int fd = open((g_files + "/tfd.log").c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+            int fd = open((g_logdir + "/tfd.log").c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
             if (fd >= 0) { dup2(fd, 2); close(fd); }
             pthread_attr_t at; pthread_attr_init(&at); pthread_attr_setstacksize(&at, 256u << 20);
             pthread_t t;
@@ -182,12 +196,18 @@ jobs:
 
           public class MainActivity extends Activity implements SurfaceHolder.Callback {
             static { System.loadLibrary("tfdhost"); }
-            native void nativeStart(android.view.Surface surface, String nativeDir, String filesDir, String gameDir);
+            native void nativeStart(android.view.Surface surface, String nativeDir, String filesDir, String gameDir, String logDir);
 
             TextView tv;
             SurfaceHolder holder;
             boolean surfaceReady, started, askedPermission;
             final Handler h = new Handler(Looper.getMainLooper());
+
+            String logDir() {
+              File d = new File(Environment.getExternalStorageDirectory(), "TFD-Recomp");
+              d.mkdirs();
+              return d.getAbsolutePath();
+            }
 
             String findGame() {
               File pref = new File("/storage/emulated/0/TRANSFORMERS - Devastation");
@@ -199,14 +219,16 @@ jobs:
 
             String tail(int maxBytes, int maxLines) {
               try {
-                File f = new File(getFilesDir(), "tfd.log");
+                File f = new File(logDir(), "tfd.log");
                 if (!f.exists()) return "";
                 RandomAccessFile r = new RandomAccessFile(f, "r");
                 long len = r.length(); long start = Math.max(0, len - maxBytes);
                 r.seek(start); byte[] b = new byte[(int) (len - start)]; r.readFully(b); r.close();
                 String[] lines = new String(b, "UTF-8").split("\n");
+                java.util.ArrayList<String> keep = new java.util.ArrayList<String>();
+                for (String l : lines) if (!l.startsWith("[watch]") && l.length() > 0) keep.add(l);
                 StringBuilder sb = new StringBuilder();
-                for (int i = Math.max(0, lines.length - maxLines); i < lines.length; i++) sb.append(lines[i]).append('\n');
+                for (int i = Math.max(0, keep.size() - maxLines); i < keep.size(); i++) sb.append(keep.get(i)).append('\n');
                 return sb.toString();
               } catch (Exception e) { return "log read error: " + e; }
             }
@@ -219,14 +241,14 @@ jobs:
               sv.getHolder().addCallback(this);
               root.addView(sv, new FrameLayout.LayoutParams(-1, -1));
               tv = new TextView(this);
-              tv.setTextColor(Color.WHITE); tv.setBackgroundColor(0x88000000); tv.setTextSize(10);
+              tv.setTextColor(Color.WHITE); tv.setBackgroundColor(0x88000000); tv.setTextSize(9);
               tv.setPadding(12, 8, 12, 8); tv.setText("starting...");
               root.addView(tv, new FrameLayout.LayoutParams(-2, -2));
               root.setOnClickListener(new View.OnClickListener() { public void onClick(View v) {
                 tv.setVisibility(tv.getVisibility() == View.VISIBLE ? View.GONE : View.VISIBLE); } });
               setContentView(root);
               h.post(new Runnable() { public void run() {
-                if (started) tv.setText(tail(6000, 16));
+                if (started) tv.setText(tail(60000, 30));
                 h.postDelayed(this, 1000);
               } });
             }
@@ -252,7 +274,7 @@ jobs:
               if (game == null) { tv.setText("Game folder not found: need a folder with TransformersDevastation.exe in /storage/emulated/0"); return; }
               started = true;
               tv.setText("starting game from " + game);
-              nativeStart(holder.getSurface(), getApplicationInfo().nativeLibraryDir, getFilesDir().getAbsolutePath(), game);
+              nativeStart(holder.getSurface(), getApplicationInfo().nativeLibraryDir, getFilesDir().getAbsolutePath(), game, logDir());
             }
 
             @Override public void surfaceCreated(SurfaceHolder hd) { holder = hd; surfaceReady = true; tryStart(); }
