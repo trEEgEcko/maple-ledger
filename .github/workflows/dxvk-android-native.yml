@@ -1,0 +1,174 @@
+name: DXVK Native 1.9.2b Android (arm64)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Fetch port kit from public TFTM2007 fork
+        run: |
+          set -e
+          git clone --depth 1 https://github.com/trEEgEcko/TFTM2007 tftm
+          mkdir -p ports
+          cp -r tftm/ports/dxvk_android ports/
+          rm -rf tftm
+          for f in prepare.py android_wsi.cpp android_wsi.h spirv_specialize.cpp spirv_specialize.h include/vulkan_android.h; do
+            test -f "ports/dxvk_android/$f" || { echo "TFTM2007 ports/dxvk_android missing $f"; exit 1; }
+          done
+          echo "kit ok"
+
+      - name: Install NDK 27.1
+        run: |
+          SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$SDK" "ndk;27.1.12297006" >/dev/null
+          echo "NDK=$SDK/ndk/27.1.12297006" >> "$GITHUB_ENV"
+          ls "$SDK/ndk/27.1.12297006/shader-tools/linux-x86_64" "$SDK/ndk/27.1.12297006/sources/third_party/shaderc/third_party/spirv-tools/Android.mk"
+
+      - name: Clone pinned DXVK Native
+        run: |
+          git clone https://github.com/Joshua-Ashton/dxvk-native external/dxvk-native
+          git -C external/dxvk-native checkout c8dc91fabd00cac11d697ccf07426e798393cd40
+          git -C external/dxvk-native rev-parse HEAD
+
+      - name: Write build script
+        run: |
+          cat > build_dxvk_android.py <<'PY'
+          import os, sys, json, hashlib, struct, shutil, subprocess, importlib.util
+          from pathlib import Path
+          from concurrent.futures import ThreadPoolExecutor
+
+          ROOT = Path.cwd()
+          NDK = Path(os.environ["NDK"])
+          BIN = NDK / "toolchains/llvm/prebuilt/linux-x86_64/bin"
+          CC, CXX, AR, NM = BIN / "clang", BIN / "clang++", BIN / "llvm-ar", BIN / "llvm-nm"
+          TRIPLE = "aarch64-linux-android29"
+          PORT = ROOT / "ports/dxvk_android"
+          WORK = ROOT / "work"
+          OUT = WORK / "dxvk-arm64-v8a"
+          JOBS = os.cpu_count() or 4
+
+          def sha(p): return hashlib.sha256(Path(p).read_bytes()).hexdigest()
+
+          def run(cmd, **kw):
+              r = subprocess.run([str(c) for c in cmd], capture_output=True, text=True, errors="replace", **kw)
+              if r.returncode:
+                  raise RuntimeError("FAILED: %s\n%s" % (" ".join(str(c) for c in cmd)[:300], (r.stdout + r.stderr)[-6000:]))
+              return r.stdout
+
+          WORK.mkdir(exist_ok=True); OUT.mkdir(parents=True, exist_ok=True)
+
+          # 1. prepare patched source
+          spec = importlib.util.spec_from_file_location("dxvk_prepare", PORT / "prepare.py")
+          recipe = importlib.util.module_from_spec(spec); spec.loader.exec_module(recipe)
+          prepared = WORK / "dxvk-source"
+          prep = recipe.prepare((ROOT / "external/dxvk-native").resolve(), prepared, WORK)
+          print("PREPARED patches=%d files=%d" % (len(prep["patches"]), len(prep["files"])), flush=True)
+
+          # 2. SPIRV-Tools from the NDK (ndk-build)
+          spv_src = NDK / "sources/third_party/shaderc/third_party/spirv-tools"
+          sb = WORK / "spvbuild"; sb.mkdir(exist_ok=True)
+          (sb / "Android.mk").write_text("include " + spv_src.as_posix() + "/Android.mk\n")
+          (sb / "Application.mk").write_text("APP_ABI := arm64-v8a\nAPP_PLATFORM := android-29\nAPP_STL := c++_static\nAPP_OPTIM := release\nAPP_CPPFLAGS := -fPIC\nAPP_MODULES := SPIRV-Tools-opt\n")
+          log = run([NDK / "ndk-build", "NDK_PROJECT_PATH=null", "APP_BUILD_SCRIPT=" + str(sb / "Android.mk"),
+                     "NDK_APPLICATION_MK=" + str(sb / "Application.mk"), "NDK_OUT=" + str(sb / "obj"),
+                     "NDK_LIBS_OUT=" + str(sb / "libs"), "-j", str(JOBS)])
+          spv_archives = [sb / "obj/local/arm64-v8a" / n for n in ("libSPIRV-Tools-opt.a", "libSPIRV-Tools.a")]
+          for a in spv_archives:
+              if not a.is_file(): raise RuntimeError("missing " + str(a))
+          print("SPIRV-Tools built", [a.name for a in spv_archives], flush=True)
+
+          # 3. built-in shaders -> headers
+          st = NDK / "shader-tools/linux-x86_64"
+          glslc, val = st / "glslc", st / "spirv-val"
+          gen = prepared / "generated"; gen.mkdir(exist_ok=True)
+          count = 0
+          for folder in ("src/dxvk/shaders", "src/dxvk/hud/shaders", "src/d3d9/shaders"):
+              for s in sorted((prepared / folder).iterdir()):
+                  if s.suffix not in (".vert", ".frag", ".comp", ".geom"): continue
+                  spv = gen / (s.stem + ".spv")
+                  run([glslc, "--target-env=vulkan1.1", s, "-o", spv])
+                  run([val, "--target-env", "vulkan1.1", spv])
+                  d = spv.read_bytes()
+                  assert len(d) % 4 == 0 and d[:4] == b"\x03\x02\x23\x07"
+                  w = struct.unpack("<" + "I" * (len(d) // 4), d)
+                  (gen / (s.stem + ".h")).write_text("#pragma once\n#include <stdint.h>\nconst uint32_t " + s.stem + "[] = {\n" +
+                      "\n".join("  " + ", ".join("0x%08x" % x for x in w[i:i + 8]) + "," for i in range(0, len(w), 8)) + "\n};\n")
+                  count += 1
+          print("VALIDATED %d Vulkan 1.1 shaders" % count, flush=True)
+
+          # 4. compile
+          pats = ("src/util/*.cpp", "src/util/com/*.cpp", "src/util/config/*.cpp", "src/util/log/*.cpp", "src/util/sha1/*.c",
+                  "src/util/sha1/*.cpp", "src/util/sync/*.cpp", "src/dxso/*.cpp", "src/spirv/*.cpp", "src/vulkan/*.cpp",
+                  "src/dxvk/*.cpp", "src/dxvk/hud/*.cpp", "src/d3d9/*.cpp")
+          srcs = sorted(set(p for pat in pats for p in prepared.glob(pat)))
+          srcs = [p for p in srcs if p.name not in ("util_gdi.cpp", "dxvk_openvr.cpp", "dxvk_openxr.cpp")]
+          srcs += [prepared / ("src/util/platform/%s.cpp" % n) for n in ("util_env_linux", "util_luid_linux", "util_string_linux", "thread_native")]
+          srcs += [PORT / "android_wsi.cpp", PORT / "spirv_specialize.cpp"]
+          incs = [prepared, prepared / "include", prepared / "src/util", prepared / "include/native", prepared / "include/native/windows",
+                  prepared / "include/native/directx", prepared / "generated", PORT, spv_src / "include"]
+          common = ["--target=" + TRIPLE, "-fPIC", "-O2", "-g0", "-fno-strict-aliasing", "-ffunction-sections", "-fdata-sections",
+                    "-DDXVK_NATIVE", "-DDXVK_PLATFORM_LINUX", "-DDXVK_WSI_ANDROID", "-DVK_USE_PLATFORM_ANDROID_KHR", "-DNOMINMAX",
+                    "-Wno-deprecated-declarations", "-Wno-unused-private-field", "-Wno-microsoft-exception-spec", "-Wno-ignored-attributes"]
+          for i in incs: common += ["-I", str(i)]
+          objs = [OUT / ("%04d_%s.o" % (i, p.name)) for i, p in enumerate(srcs)]
+          errors = []
+          def comp(item):
+              s, o = item
+              if s.suffix == ".cpp": cmd = [CXX] + common + ["-std=c++17", "-c", s, "-o", o]
+              else: cmd = [CC] + common + ["-std=c11", "-c", s, "-o", o]
+              try: run(cmd)
+              except Exception as e: errors.append(str(e))
+          with ThreadPoolExecutor(max_workers=JOBS) as pool: list(pool.map(comp, zip(srcs, objs)))
+          if errors:
+              print("\n\n".join(errors[:5])); print("COMPILE ERRORS: %d of %d" % (len(errors), len(srcs))); sys.exit(1)
+          print("COMPILED %d objects" % len(objs), flush=True)
+
+          # 5. merge archive + link
+          arch = OUT / "libdxvk_android.a"; arch.unlink(missing_ok=True)
+          mri = 'CREATE "%s"\n' % arch + "".join('ADDMOD "%s"\n' % o for o in objs) + "".join('ADDLIB "%s"\n' % a for a in spv_archives) + "SAVE\nEND\n"
+          r = subprocess.run([str(AR), "-M"], input=mri, capture_output=True, text=True)
+          if r.returncode: raise RuntimeError("ar failed: " + r.stderr)
+          so = OUT / "libdxvk_android.so"
+          run([CXX, "--target=" + TRIPLE, "-shared", "-static-libstdc++", "-Wl,--no-undefined", "-Wl,-z,max-page-size=16384",
+               "-Wl,-soname,libdxvk_android.so", "-Wl,--whole-archive", arch, "-Wl,--no-whole-archive",
+               "-lvulkan", "-landroid", "-llog", "-ldl", "-latomic", "-o", so])
+          hdr = so.read_bytes()[:20]
+          assert hdr[:4] == b"\x7fELF" and hdr[4] == 2 and int.from_bytes(hdr[18:20], "little") == 183, "not aarch64 ELF"
+
+          # 6. verify exports
+          syms = run([NM, "-D", "--defined-only", so])
+          need = ["Direct3DCreate9", "dxvkAndroidSetWindow", "dxvkAndroidGetWindowHandle", "dxvkAndroidSetRenderSize"]
+          found = {n: (n in syms) for n in need}
+          print("EXPORTS", json.dumps(found), flush=True)
+          summary = {"status": "built", "revision": recipe.PIN, "shared_sha256": sha(so), "shared_bytes": so.stat().st_size,
+                     "objects": len(objs), "shaders": count, "exports": found, "ndk": os.environ["NDK"]}
+          (OUT / "dxvk-build-summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+          print("RESULT: " + ("PASS" if all(found.values()) else "FAIL (missing exports)"), flush=True)
+          sys.exit(0 if all(found.values()) else 1)
+          PY
+
+      - name: Build
+        run: |
+          rc=0; python3 build_dxvk_android.py > build.log 2>&1 || rc=$?
+          grep -E "^(PREPARED|VALIDATED|COMPILED|EXPORTS|RESULT)" build.log || true
+          exit $rc
+
+      - name: Upload
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dxvk-android-arm64
+          path: |
+            build.log
+            work/dxvk-arm64-v8a/libdxvk_android.so
+            work/dxvk-arm64-v8a/dxvk-build-summary.json
+          if-no-files-found: warn
