@@ -1,0 +1,493 @@
+name: DXVK Android + Turnip probe APK
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Fetch port kit from public TFTM2007 fork
+        run: |
+          set -e
+          git clone --depth 1 https://github.com/trEEgEcko/TFTM2007 tftm
+          mkdir -p ports
+          cp -r tftm/ports/dxvk_android ports/
+          rm -rf tftm
+          for f in prepare.py android_wsi.cpp android_wsi.h spirv_specialize.cpp spirv_specialize.h include/vulkan_android.h; do
+            test -f "ports/dxvk_android/$f" || { echo "TFTM2007 ports/dxvk_android missing $f"; exit 1; }
+          done
+          echo "kit ok"
+
+      - name: Install NDK 27.1
+        run: |
+          SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$SDK" "ndk;27.1.12297006" "platforms;android-34" "build-tools;34.0.0" >/dev/null
+          echo "SDK=$SDK" >> "$GITHUB_ENV"
+          echo "NDK=$SDK/ndk/27.1.12297006" >> "$GITHUB_ENV"
+          ls "$SDK/ndk/27.1.12297006/shader-tools/linux-x86_64" "$SDK/ndk/27.1.12297006/sources/third_party/shaderc/third_party/spirv-tools/Android.mk"
+
+      - name: Clone pinned DXVK Native
+        run: |
+          git clone https://github.com/Joshua-Ashton/dxvk-native external/dxvk-native
+          git -C external/dxvk-native checkout c8dc91fabd00cac11d697ccf07426e798393cd40
+          git -C external/dxvk-native rev-parse HEAD
+
+      - name: Write build script
+        run: |
+          cat > build_dxvk_android.py <<'PY'
+          import os, sys, json, hashlib, struct, shutil, subprocess, importlib.util
+          from pathlib import Path
+          from concurrent.futures import ThreadPoolExecutor
+
+          ROOT = Path.cwd()
+          NDK = Path(os.environ["NDK"])
+          BIN = NDK / "toolchains/llvm/prebuilt/linux-x86_64/bin"
+          CC, CXX, AR, NM = BIN / "clang", BIN / "clang++", BIN / "llvm-ar", BIN / "llvm-nm"
+          TRIPLE = "aarch64-linux-android29"
+          PORT = ROOT / "ports/dxvk_android"
+          WORK = ROOT / "work"
+          OUT = WORK / "dxvk-arm64-v8a"
+          JOBS = os.cpu_count() or 4
+
+          def sha(p): return hashlib.sha256(Path(p).read_bytes()).hexdigest()
+
+          def run(cmd, **kw):
+              r = subprocess.run([str(c) for c in cmd], capture_output=True, text=True, errors="replace", **kw)
+              if r.returncode:
+                  raise RuntimeError("FAILED: %s\n%s" % (" ".join(str(c) for c in cmd)[:300], (r.stdout + r.stderr)[-6000:]))
+              return r.stdout
+
+          WORK.mkdir(exist_ok=True); OUT.mkdir(parents=True, exist_ok=True)
+
+          # 1. prepare patched source
+          spec = importlib.util.spec_from_file_location("dxvk_prepare", PORT / "prepare.py")
+          recipe = importlib.util.module_from_spec(spec); spec.loader.exec_module(recipe)
+          prepared = WORK / "dxvk-source"
+          prep = recipe.prepare((ROOT / "external/dxvk-native").resolve(), prepared, WORK)
+          print("PREPARED patches=%d files=%d" % (len(prep["patches"]), len(prep["files"])), flush=True)
+
+          # 2. SPIRV-Tools from the NDK (ndk-build)
+          spv_src = NDK / "sources/third_party/shaderc/third_party/spirv-tools"
+          sb = WORK / "spvbuild"; sb.mkdir(exist_ok=True)
+          (sb / "Android.mk").write_text("include " + spv_src.as_posix() + "/Android.mk\n")
+          (sb / "Application.mk").write_text("APP_ABI := arm64-v8a\nAPP_PLATFORM := android-29\nAPP_STL := c++_static\nAPP_OPTIM := release\nAPP_CPPFLAGS := -fPIC\nAPP_MODULES := SPIRV-Tools-opt\n")
+          log = run([NDK / "ndk-build", "NDK_PROJECT_PATH=null", "APP_BUILD_SCRIPT=" + str(sb / "Android.mk"),
+                     "NDK_APPLICATION_MK=" + str(sb / "Application.mk"), "NDK_OUT=" + str(sb / "obj"),
+                     "NDK_LIBS_OUT=" + str(sb / "libs"), "-j", str(JOBS)])
+          spv_archives = [sb / "obj/local/arm64-v8a" / n for n in ("libSPIRV-Tools-opt.a", "libSPIRV-Tools.a")]
+          for a in spv_archives:
+              if not a.is_file(): raise RuntimeError("missing " + str(a))
+          print("SPIRV-Tools built", [a.name for a in spv_archives], flush=True)
+
+          # 3. built-in shaders -> headers
+          st = NDK / "shader-tools/linux-x86_64"
+          glslc, val = st / "glslc", st / "spirv-val"
+          gen = prepared / "generated"; gen.mkdir(exist_ok=True)
+          count = 0
+          for folder in ("src/dxvk/shaders", "src/dxvk/hud/shaders", "src/d3d9/shaders"):
+              for s in sorted((prepared / folder).iterdir()):
+                  if s.suffix not in (".vert", ".frag", ".comp", ".geom"): continue
+                  spv = gen / (s.stem + ".spv")
+                  run([glslc, "--target-env=vulkan1.1", s, "-o", spv])
+                  run([val, "--target-env", "vulkan1.1", spv])
+                  d = spv.read_bytes()
+                  assert len(d) % 4 == 0 and d[:4] == b"\x03\x02\x23\x07"
+                  w = struct.unpack("<" + "I" * (len(d) // 4), d)
+                  (gen / (s.stem + ".h")).write_text("#pragma once\n#include <stdint.h>\nconst uint32_t " + s.stem + "[] = {\n" +
+                      "\n".join("  " + ", ".join("0x%08x" % x for x in w[i:i + 8]) + "," for i in range(0, len(w), 8)) + "\n};\n")
+                  count += 1
+          print("VALIDATED %d Vulkan 1.1 shaders" % count, flush=True)
+
+          # 4. compile
+          pats = ("src/util/*.cpp", "src/util/com/*.cpp", "src/util/config/*.cpp", "src/util/log/*.cpp", "src/util/sha1/*.c",
+                  "src/util/sha1/*.cpp", "src/util/sync/*.cpp", "src/dxso/*.cpp", "src/spirv/*.cpp", "src/vulkan/*.cpp",
+                  "src/dxvk/*.cpp", "src/dxvk/hud/*.cpp", "src/d3d9/*.cpp")
+          srcs = sorted(set(p for pat in pats for p in prepared.glob(pat)))
+          srcs = [p for p in srcs if p.name not in ("util_gdi.cpp", "dxvk_openvr.cpp", "dxvk_openxr.cpp")]
+          srcs += [prepared / ("src/util/platform/%s.cpp" % n) for n in ("util_env_linux", "util_luid_linux", "util_string_linux", "thread_native")]
+          srcs += [PORT / "android_wsi.cpp", PORT / "spirv_specialize.cpp"]
+          wrap = WORK / "vk_proc_wrap.cpp"
+          wrap.write_text(r"""
+          #include <vulkan/vulkan.h>
+          #include <exception>
+          #include <string>
+          #include <cstdlib>
+          static PFN_vkGetInstanceProcAddr g_gipa = nullptr;
+          static void (*g_cb)(const char*) = nullptr;
+          extern "C" PFN_vkVoidFunction __real_vkGetInstanceProcAddr(VkInstance, const char*);
+          extern "C" VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL __wrap_vkGetInstanceProcAddr(VkInstance i, const char* n) {
+            return g_gipa ? g_gipa(i, n) : __real_vkGetInstanceProcAddr(i, n);
+          }
+          extern "C" __attribute__((visibility("default"))) void dxvkAndroidSetGetInstanceProcAddr(PFN_vkGetInstanceProcAddr p) { g_gipa = p; }
+          static void term_handler() {
+            std::string s = "unknown exception";
+            try { auto e = std::current_exception(); if (e) std::rethrow_exception(e); }
+            catch (const std::exception& x) { s = x.what(); } catch (...) {}
+            if (g_cb) g_cb(s.c_str());
+            std::abort();
+          }
+          extern "C" __attribute__((visibility("default"))) void dxvkAndroidInstallTerminateHandler(void (*cb)(const char*)) { g_cb = cb; std::set_terminate(term_handler); }
+          """.replace("\n          ", "\n"))
+          srcs += [wrap]
+          incs = [prepared, prepared / "include", prepared / "src/util", prepared / "include/native", prepared / "include/native/windows",
+                  prepared / "include/native/directx", prepared / "generated", PORT, spv_src / "include"]
+          common = ["--target=" + TRIPLE, "-fPIC", "-O2", "-g0", "-fno-strict-aliasing", "-ffunction-sections", "-fdata-sections",
+                    "-DDXVK_NATIVE", "-DDXVK_PLATFORM_LINUX", "-DDXVK_WSI_ANDROID", "-DVK_USE_PLATFORM_ANDROID_KHR", "-DNOMINMAX",
+                    "-Wno-deprecated-declarations", "-Wno-unused-private-field", "-Wno-microsoft-exception-spec", "-Wno-ignored-attributes"]
+          for i in incs: common += ["-I", str(i)]
+          objs = [OUT / ("%04d_%s.o" % (i, p.name)) for i, p in enumerate(srcs)]
+          errors = []
+          def comp(item):
+              s, o = item
+              if s.suffix == ".cpp": cmd = [CXX] + common + ["-std=c++17", "-c", s, "-o", o]
+              else: cmd = [CC] + common + ["-std=c11", "-c", s, "-o", o]
+              try: run(cmd)
+              except Exception as e: errors.append(str(e))
+          with ThreadPoolExecutor(max_workers=JOBS) as pool: list(pool.map(comp, zip(srcs, objs)))
+          if errors:
+              print("\n\n".join(errors[:5])); print("COMPILE ERRORS: %d of %d" % (len(errors), len(srcs))); sys.exit(1)
+          print("COMPILED %d objects" % len(objs), flush=True)
+
+          # 5. merge archive + link
+          arch = OUT / "libdxvk_android.a"; arch.unlink(missing_ok=True)
+          mri = 'CREATE "%s"\n' % arch + "".join('ADDMOD "%s"\n' % o for o in objs) + "".join('ADDLIB "%s"\n' % a for a in spv_archives) + "SAVE\nEND\n"
+          r = subprocess.run([str(AR), "-M"], input=mri, capture_output=True, text=True)
+          if r.returncode: raise RuntimeError("ar failed: " + r.stderr)
+          so = OUT / "libdxvk_android.so"
+          run([CXX, "--target=" + TRIPLE, "-shared", "-static-libstdc++", "-Wl,--no-undefined", "-Wl,-z,max-page-size=16384", "-Wl,--wrap=vkGetInstanceProcAddr",
+               "-Wl,-soname,libdxvk_android.so", "-Wl,--whole-archive", arch, "-Wl,--no-whole-archive",
+               "-lvulkan", "-landroid", "-llog", "-ldl", "-latomic", "-o", so])
+          hdr = so.read_bytes()[:20]
+          assert hdr[:4] == b"\x7fELF" and hdr[4] == 2 and int.from_bytes(hdr[18:20], "little") == 183, "not aarch64 ELF"
+
+          # 6. verify exports
+          syms = run([NM, "-D", "--defined-only", so])
+          need = ["Direct3DCreate9", "dxvkAndroidSetWindow", "dxvkAndroidGetWindowHandle", "dxvkAndroidSetRenderSize", "dxvkAndroidSetGetInstanceProcAddr", "dxvkAndroidInstallTerminateHandler"]
+          found = {n: (n in syms) for n in need}
+          print("EXPORTS", json.dumps(found), flush=True)
+          summary = {"status": "built", "revision": recipe.PIN, "shared_sha256": sha(so), "shared_bytes": so.stat().st_size,
+                     "objects": len(objs), "shaders": count, "exports": found, "ndk": os.environ["NDK"]}
+          (OUT / "dxvk-build-summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+          print("RESULT: " + ("PASS" if all(found.values()) else "FAIL (missing exports)"), flush=True)
+          sys.exit(0 if all(found.values()) else 1)
+          PY
+
+      - name: Build
+        run: |
+          rc=0; python3 build_dxvk_android.py > build.log 2>&1 || rc=$?
+          grep -E "^(PREPARED|VALIDATED|COMPILED|EXPORTS|RESULT)" build.log || true
+          exit $rc
+
+      - name: Build libadrenotools (arm64)
+        run: |
+          set -e
+          git clone --recursive https://github.com/bylaws/libadrenotools external/libadrenotools
+          git -C external/libadrenotools checkout 8fae8ce254dfc1344527e05301e43f37dea2df80
+          git -C external/libadrenotools submodule update --init --recursive
+          test "$(git -C external/libadrenotools/lib/linkernsbypass rev-parse HEAD)" = "aa3975893d83ef1bc84c321ec60c65fbf1287887"
+          B="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          S=external/libadrenotools; L=$S/lib/linkernsbypass; O=work/adrenotools; mkdir -p $O
+          F="--target=aarch64-linux-android29 -O2 -g0 -fPIC -I $S -I $S/include -I $L"
+          $B/clang++ $F -std=c++17 -c $L/android_linker_ns.cpp -o $O/ns.o
+          $B/clang++ $F -std=c++17 -c $L/elf_soname_patcher.cpp -o $O/patch.o
+          $B/clang++ $F -std=c++17 -c $S/src/bcenabler.cpp -o $O/bc.o
+          $B/clang++ $F -std=c++17 -c $S/src/driver.cpp -o $O/driver.o
+          $B/clang++ $F -std=c++17 -fvisibility=hidden -c $S/src/hook/hook_impl.cpp -o $O/hook.o
+          $B/llvm-ar rcs $O/liblinkernsbypass.a $O/ns.o $O/patch.o
+          LF="$F -shared -Wl,--no-undefined -Wl,-z,max-page-size=16384 -Wl,--exclude-libs,ALL -static-libstdc++"
+          $B/clang++ $LF -Wl,-soname,libhook_impl.so $O/hook.o $O/liblinkernsbypass.a -landroid -llog -ldl -o $O/libhook_impl.so
+          $B/clang++ $LF -Wl,-soname,libadrenotools.so $O/bc.o $O/driver.o $O/liblinkernsbypass.a -landroid -llog -ldl -o $O/libadrenotools.so
+          ls -la $O/*.so
+
+      - name: Write probe sources
+        run: |
+          mkdir -p probe/java/com/treegecko/tfdprobe
+          cat > probe/probe.cpp <<'EOF'
+          #include <jni.h>
+          #include <android/native_window_jni.h>
+          #include <android/log.h>
+          #include <dlfcn.h>
+          #include <unistd.h>
+          #include <vulkan/vulkan.h>
+          #include <cstdio>
+          #include <cstdarg>
+          #include <cstring>
+          #include <cstdlib>
+          #include <cstdint>
+          #include <string>
+          #include <chrono>
+
+          static FILE* g_log = nullptr;
+          static void L(const char* f, ...) {
+            char b[1500]; va_list a; va_start(a, f); vsnprintf(b, sizeof b, f, a); va_end(a);
+            __android_log_print(ANDROID_LOG_INFO, "TFDProbe", "%s", b);
+            if (g_log) { fprintf(g_log, "%s\n", b); fflush(g_log); }
+          }
+          static void on_term(const char* m) { L("TERMINATE (uncaught C++ exception): %s", m); }
+
+          typedef int32_t HRESULT; typedef void* Obj;
+          #define VT(o) (*(void***)(o))
+          #define CALL(o, idx, type, ...) ((type)VT(o)[idx])(o, ##__VA_ARGS__)
+          struct LockedRect { uint32_t Pitch; void* pBits; };
+          struct PresentParams {
+            uint32_t W, H, Fmt, Count, MS, MSQ, Swap; void* hWnd; int32_t Windowed, AutoDS; uint32_t DSFmt, Flags, Hz, Interval;
+          };
+
+          static PFN_vkGetInstanceProcAddr load_driver(const std::string& native) {
+            if (access((native + "/libvulkan_turnip.so").c_str(), F_OK) == 0) {
+              void* tools = dlopen((native + "/libadrenotools.so").c_str(), RTLD_NOW | RTLD_LOCAL);
+              if (!tools) { L("FAIL dlopen libadrenotools: %s", dlerror()); return nullptr; }
+              typedef void* (*Open)(int, int, const char*, const char*, const char*, const char*, const char*, void**);
+              auto open = (Open)dlsym(tools, "adrenotools_open_libvulkan");
+              if (!open) { L("FAIL adrenotools_open_libvulkan missing"); return nullptr; }
+              std::string dir = native + "/";
+              void* loader = open(RTLD_NOW, 1, nullptr, native.c_str(), dir.c_str(), "libvulkan_turnip.so", nullptr, nullptr);
+              if (!loader) { L("FAIL custom driver failed to load (see logcat: adrenotools)"); return nullptr; }
+              auto p = (PFN_vkGetInstanceProcAddr)dlsym(loader, "vkGetInstanceProcAddr");
+              L("custom driver loaded: bundled libvulkan_turnip.so, gipa=%p", (void*)p);
+              return p;
+            }
+            L("no bundled driver in APK; using SYSTEM Vulkan loader");
+            void* sys = dlopen("libvulkan.so", RTLD_NOW);
+            return sys ? (PFN_vkGetInstanceProcAddr)dlsym(sys, "vkGetInstanceProcAddr") : nullptr;
+          }
+
+          static bool dump_device(PFN_vkGetInstanceProcAddr gipa) {
+            auto create = (PFN_vkCreateInstance)gipa(nullptr, "vkCreateInstance");
+            if (!create) { L("FAIL vkCreateInstance missing"); return false; }
+            VkApplicationInfo ai{}; ai.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO; ai.apiVersion = VK_API_VERSION_1_1;
+            VkInstanceCreateInfo ci{}; ci.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO; ci.pApplicationInfo = &ai;
+            VkInstance inst = VK_NULL_HANDLE;
+            VkResult r = create(&ci, nullptr, &inst);
+            if (r != VK_SUCCESS) { L("FAIL vkCreateInstance = %d", (int)r); return false; }
+            auto enumerate = (PFN_vkEnumeratePhysicalDevices)gipa(inst, "vkEnumeratePhysicalDevices");
+            auto props = (PFN_vkGetPhysicalDeviceProperties)gipa(inst, "vkGetPhysicalDeviceProperties");
+            auto exts = (PFN_vkEnumerateDeviceExtensionProperties)gipa(inst, "vkEnumerateDeviceExtensionProperties");
+            VkPhysicalDevice dev[8]; uint32_t n = 8; enumerate(inst, &n, dev);
+            bool ok = false;
+            for (uint32_t i = 0; i < n; i++) {
+              VkPhysicalDeviceProperties p{}; props(dev[i], &p);
+              L("device[%u]: %s vendor=0x%04x api=%u.%u.%u driver=0x%x", i, p.deviceName, p.vendorID,
+                VK_VERSION_MAJOR(p.apiVersion), VK_VERSION_MINOR(p.apiVersion), VK_VERSION_PATCH(p.apiVersion), p.driverVersion);
+              uint32_t ec = 0; exts(dev[i], nullptr, &ec, nullptr);
+              L("device[%u]: %u device extensions", i, ec);
+              ok = true;
+            }
+            auto destroy = (PFN_vkDestroyInstance)gipa(inst, "vkDestroyInstance"); if (destroy) destroy(inst, nullptr);
+            return ok;
+          }
+
+          static void run(JNIEnv* env, jobject surface, const std::string& native, const std::string& files) {
+            L("probe start; nativeDir=%s", native.c_str());
+            PFN_vkGetInstanceProcAddr gipa = load_driver(native);
+            if (!gipa) { L("RESULT: FAIL (driver)"); return; }
+            if (!dump_device(gipa)) { L("RESULT: FAIL (vulkan instance)"); return; }
+
+            void* lib = dlopen((native + "/libdxvk_android.so").c_str(), RTLD_NOW);
+            if (!lib) { L("FAIL dlopen libdxvk_android.so: %s", dlerror()); L("RESULT: FAIL (dxvk load)"); return; }
+            auto setg = (void (*)(PFN_vkGetInstanceProcAddr))dlsym(lib, "dxvkAndroidSetGetInstanceProcAddr");
+            auto term = (void (*)(void (*)(const char*)))dlsym(lib, "dxvkAndroidInstallTerminateHandler");
+            auto setwin = (void (*)(ANativeWindow*))dlsym(lib, "dxvkAndroidSetWindow");
+            auto getwin = (void* (*)())dlsym(lib, "dxvkAndroidGetWindowHandle");
+            auto setsize = (void (*)(uint32_t, uint32_t))dlsym(lib, "dxvkAndroidSetRenderSize");
+            auto create9 = (Obj (*)(uint32_t))dlsym(lib, "Direct3DCreate9");
+            if (!setg || !term || !setwin || !getwin || !setsize || !create9) { L("FAIL missing exports"); L("RESULT: FAIL (exports)"); return; }
+            setg(gipa); term(on_term);
+
+            ANativeWindow* win = ANativeWindow_fromSurface(env, surface);
+            int W = win ? ANativeWindow_getWidth(win) : 0, H = win ? ANativeWindow_getHeight(win) : 0;
+            if (W <= 0 || H <= 0) { W = 1280; H = 720; }
+            L("window %dx%d", W, H);
+            setwin(win); setsize(W, H);
+
+            L("Direct3DCreate9...");
+            Obj d3d = create9(32);
+            L("Direct3DCreate9 -> %p", d3d);
+            if (!d3d) { L("RESULT: FAIL (Direct3DCreate9)"); return; }
+            PresentParams pp{}; pp.W = W; pp.H = H; pp.Fmt = 22; pp.Count = 1; pp.Swap = 1; pp.hWnd = getwin(); pp.Windowed = 1;
+            pp.AutoDS = 1; pp.DSFmt = 75; pp.Interval = 0x80000000u;
+            Obj dev = nullptr;
+            HRESULT hr = CALL(d3d, 16, HRESULT (*)(Obj, uint32_t, uint32_t, void*, uint32_t, PresentParams*, Obj*), 0, 1, pp.hWnd, 0x40, &pp, &dev);
+            L("CreateDevice hr=0x%08X dev=%p", (unsigned)hr, dev);
+            if (hr < 0 || !dev) { L("RESULT: FAIL (CreateDevice)"); return; }
+            CALL(dev, 41, HRESULT (*)(Obj));
+            hr = CALL(dev, 43, HRESULT (*)(Obj, uint32_t, const void*, uint32_t, uint32_t, float, uint32_t), 0, 0, 1 | 2, 0xFF3060C0u, 1.0f, 0);
+            L("Clear hr=0x%08X", (unsigned)hr);
+            CALL(dev, 42, HRESULT (*)(Obj));
+            Obj bb = nullptr, sys = nullptr; bool pixel_ok = false;
+            hr = CALL(dev, 18, HRESULT (*)(Obj, uint32_t, uint32_t, uint32_t, Obj*), 0, 0, 0, &bb);
+            if (hr >= 0) hr = CALL(dev, 36, HRESULT (*)(Obj, uint32_t, uint32_t, uint32_t, uint32_t, Obj*, void*), W, H, 22, 2, &sys, 0);
+            if (hr >= 0) hr = CALL(dev, 32, HRESULT (*)(Obj, Obj, Obj), bb, sys);
+            LockedRect lr{};
+            if (hr >= 0) hr = CALL(sys, 13, HRESULT (*)(Obj, LockedRect*, const void*, uint32_t), &lr, 0, 0x10);
+            if (hr >= 0 && lr.pBits) {
+              uint32_t c = ((uint32_t*)((uint8_t*)lr.pBits + (size_t)(H / 2) * lr.Pitch))[W / 2];
+              L("center pixel = 0x%08X (expected 0x??3060C0)", c);
+              pixel_ok = (c & 0xFFFFFF) == 0x3060C0;
+              CALL(sys, 14, HRESULT (*)(Obj));
+            } else L("readback failed hr=0x%08X", (unsigned)hr);
+            hr = CALL(dev, 17, HRESULT (*)(Obj, const void*, const void*, void*, const void*), 0, 0, 0, 0);
+            L("Present hr=0x%08X", (unsigned)hr);
+
+            // 180-frame present loop with changing colors (visual check + fps)
+            auto t0 = std::chrono::steady_clock::now(); int ok_frames = 0;
+            for (int f = 0; f < 180; f++) {
+              uint32_t c = 0xFF000000u | ((f * 255 / 180) << 16) | (((180 - f) * 255 / 180) << 8) | 0x80;
+              CALL(dev, 41, HRESULT (*)(Obj));
+              CALL(dev, 43, HRESULT (*)(Obj, uint32_t, const void*, uint32_t, uint32_t, float, uint32_t), 0, 0, 1 | 2, c, 1.0f, 0);
+              CALL(dev, 42, HRESULT (*)(Obj));
+              if (CALL(dev, 17, HRESULT (*)(Obj, const void*, const void*, void*, const void*), 0, 0, 0, 0) >= 0) ok_frames++;
+            }
+            double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            L("loop: %d/180 frames presented in %.2fs (%.1f fps)", ok_frames, sec, ok_frames / sec);
+            L("RESULT: %s", (pixel_ok && ok_frames == 180) ? "PASS" : "FAIL (pixel/present)");
+          }
+
+          extern "C" JNIEXPORT void JNICALL Java_com_treegecko_tfdprobe_MainActivity_nativeRun(JNIEnv* env, jobject, jobject surface, jstring jn, jstring jf) {
+            const char* n = env->GetStringUTFChars(jn, nullptr); const char* f = env->GetStringUTFChars(jf, nullptr);
+            std::string native = n, files = f;
+            env->ReleaseStringUTFChars(jn, n); env->ReleaseStringUTFChars(jf, f);
+            g_log = fopen((files + "/probe.log").c_str(), "w");
+            setenv("DXVK_LOG_LEVEL", "info", 1); setenv("DXVK_LOG_PATH", files.c_str(), 1);
+            setenv("DXVK_STATE_CACHE_PATH", files.c_str(), 1); setenv("XDG_CACHE_HOME", files.c_str(), 1);
+            run(env, surface, native, files);
+            if (g_log) { fclose(g_log); g_log = nullptr; }
+          }
+          EOF
+          cat > probe/java/com/treegecko/tfdprobe/MainActivity.java <<'EOF'
+          package com.treegecko.tfdprobe;
+
+          import android.app.Activity;
+          import android.graphics.Color;
+          import android.os.Bundle;
+          import android.view.Gravity;
+          import android.view.SurfaceHolder;
+          import android.view.SurfaceView;
+          import android.view.View;
+          import android.view.WindowManager;
+          import android.widget.FrameLayout;
+          import android.widget.ScrollView;
+          import android.widget.TextView;
+          import java.io.File;
+          import java.io.FileInputStream;
+          import java.io.ByteArrayOutputStream;
+
+          public class MainActivity extends Activity implements SurfaceHolder.Callback {
+            static { System.loadLibrary("tfdprobe"); }
+            native void nativeRun(android.view.Surface surface, String nativeDir, String filesDir);
+            TextView tv; boolean started = false;
+
+            String read(String name, int max) {
+              try {
+                File f = new File(getFilesDir(), name);
+                if (!f.exists()) return "";
+                FileInputStream in = new FileInputStream(f); ByteArrayOutputStream o = new ByteArrayOutputStream();
+                byte[] b = new byte[8192]; int n; while ((n = in.read(b)) > 0) o.write(b, 0, n); in.close();
+                String s = o.toString("UTF-8");
+                return s.length() > max ? s.substring(s.length() - max) : s;
+              } catch (Exception e) { return "read error: " + e; }
+            }
+
+            @Override protected void onCreate(Bundle b) {
+              super.onCreate(b);
+              getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+              FrameLayout root = new FrameLayout(this);
+              SurfaceView sv = new SurfaceView(this); sv.getHolder().addCallback(this);
+              root.addView(sv, new FrameLayout.LayoutParams(-1, -1));
+              ScrollView sc = new ScrollView(this);
+              tv = new TextView(this); tv.setTextColor(Color.WHITE); tv.setBackgroundColor(0xAA000000); tv.setTextSize(11);
+              tv.setTextIsSelectable(true); tv.setPadding(16, 48, 16, 16);
+              String prev = read("probe.log", 6000);
+              tv.setText(prev.length() > 0 ? "=== PREVIOUS RUN LOG ===\n" + prev + "\n=== starting new run ===" : "starting...");
+              sc.addView(tv);
+              root.addView(sc, new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM));
+              setContentView(root);
+            }
+
+            @Override public void surfaceCreated(SurfaceHolder h) {
+              if (started) return; started = true;
+              final android.view.Surface s = h.getSurface();
+              new Thread(new Runnable() { public void run() {
+                nativeRun(s, getApplicationInfo().nativeLibraryDir, getFilesDir().getAbsolutePath());
+                final String log = read("probe.log", 8000) + "\n----- DXVK d3d9 log (tail) -----\n" + tail();
+                runOnUiThread(new Runnable() { public void run() { tv.setText(log); } });
+              } }).start();
+            }
+            String tail() {
+              File[] fs = getFilesDir().listFiles();
+              if (fs != null) for (File f : fs) if (f.getName().endsWith("_d3d9.log")) return read(f.getName(), 3500);
+              return "(no dxvk log)";
+            }
+            @Override public void surfaceChanged(SurfaceHolder h, int f, int w, int hh) {}
+            @Override public void surfaceDestroyed(SurfaceHolder h) {}
+          }
+          EOF
+          cat > probe/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.treegecko.tfdprobe">
+            <uses-sdk android:minSdkVersion="29" android:targetSdkVersion="34"/>
+            <application android:label="TFD Probe" android:extractNativeLibs="true" android:hasCode="true">
+              <activity android:name=".MainActivity" android:exported="true"
+                        android:theme="@android:style/Theme.DeviceDefault.NoActionBar.Fullscreen"
+                        android:configChanges="orientation|screenSize|keyboardHidden">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+            </application>
+          </manifest>
+          EOF
+
+      - name: Fetch custom Turnip driver
+        env:
+          TFD_DRIVER_URL: ${{ secrets.TFD_DRIVER_URL }}
+        run: |
+          set -e
+          mkdir -p drv
+          if [ -z "$TFD_DRIVER_URL" ]; then echo "TFD_DRIVER_URL not set: APK will use the system driver"; exit 0; fi
+          curl -fsSL "$TFD_DRIVER_URL" -o drv/driver.zip
+          unzip -q -o drv/driver.zip -d drv/x
+          LIB=$(python3 -c "import json;print(json.load(open('drv/x/meta.json'))['libraryName'])")
+          cp "drv/x/$LIB" drv/libvulkan_turnip.so
+          ls -la drv/libvulkan_turnip.so
+
+      - name: Build probe APK
+        run: |
+          set -e
+          B="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          BT="$SDK/build-tools/34.0.0"; JAR="$SDK/platforms/android-34/android.jar"
+          mkdir -p apk/lib/arm64-v8a apk/dex apk/classes
+          $B/clang++ --target=aarch64-linux-android29 -std=c++17 -O2 -fPIC -shared -static-libstdc++ -Wl,-z,max-page-size=16384 \
+            probe/probe.cpp -landroid -llog -ldl -o apk/lib/arm64-v8a/libtfdprobe.so
+          $B/llvm-strip --strip-unneeded -o apk/lib/arm64-v8a/libdxvk_android.so work/dxvk-arm64-v8a/libdxvk_android.so
+          cp work/adrenotools/libadrenotools.so work/adrenotools/libhook_impl.so apk/lib/arm64-v8a/
+          if [ -f drv/libvulkan_turnip.so ]; then cp drv/libvulkan_turnip.so apk/lib/arm64-v8a/; fi
+          javac -Xlint:-options -source 8 -target 8 -cp "$JAR" -d apk/classes probe/java/com/treegecko/tfdprobe/MainActivity.java
+          "$BT/d8" --lib "$JAR" --min-api 29 --output apk/dex $(find apk/classes -name '*.class')
+          "$BT/aapt2" link -o apk/base.apk -I "$JAR" --manifest probe/AndroidManifest.xml --min-sdk-version 29 --target-sdk-version 34
+          (cd apk && cp dex/classes.dex . && zip -q -r base.apk classes.dex lib)
+          "$BT/zipalign" -f -p 4 apk/base.apk apk/aligned.apk
+          keytool -genkeypair -keystore apk/debug.jks -storepass android -keypass android -alias k -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=tfdprobe" >/dev/null 2>&1
+          "$BT/apksigner" sign --ks apk/debug.jks --ks-pass pass:android --key-pass pass:android --out TFDProbe.apk apk/aligned.apk
+          ls -la TFDProbe.apk
+          unzip -l TFDProbe.apk | grep -E "lib/|classes.dex"
+
+      - name: Upload
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tfd-probe
+          path: |
+            TFDProbe.apk
+            build.log
+            work/dxvk-arm64-v8a/dxvk-build-summary.json
+          if-no-files-found: warn
