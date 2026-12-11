@@ -21,6 +21,9 @@ on:
       include_obj:
         description: "Put obj/*.o in the encrypted bundle (true = big upload, only for disassembly)"
         default: "false"
+      gfx:
+        description: "true = real D3D9 backend glue (android target only; needs gfx/ folder in repo)"
+        default: "false"
 
 permissions:
   contents: read
@@ -60,6 +63,15 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
+
+      - name: Real D3D9 glue (optional, android only)
+        if: ${{ inputs.gfx == 'true' && inputs.target == 'android' }}
+        run: |
+          test -f gfx/patch_gfx.py && test -f gfx/tfd_gfx_glue.inc || { echo "Missing gfx/patch_gfx.py or gfx/tfd_gfx_glue.inc in the repo"; exit 1; }
+          cp gfx/tfd_gfx_glue.inc runtime/
+          python3 gfx/patch_gfx.py runtime/tfd_runtime.c || { echo "gfx patch failed: runtime differs from expected"; exit 1; }
+          echo "GFXFLAG=-DTFD_REAL_D3D9" >> "$GITHUB_ENV"
+          echo "real D3D9 glue applied"
 
       - name: Prepare tools
         run: |
@@ -286,7 +298,7 @@ jobs:
           python patches/gen_imports.py out/pe.json out/tfd_imports_gen.c 2>> out/py.err
           python patches/gen_bogus_subs.py out/undefined.txt out/bogus_subs.c 2>> out/py.err
           for f in runtime/tfd_runtime.c out/tfd_imports_gen.c out/bogus_subs.c; do
-            $CC -c $OPT -fPIC -fno-strict-aliasing -w -Ipcrecomp/runtime/recomp32 "$f" -o "obj_rt/$(basename "$f" .c).o" 2>> out/rt-compile.err \
+            $CC -c $OPT $GFXFLAG -fPIC -fno-strict-aliasing -w -Ipcrecomp/runtime/recomp32 -Iruntime "$f" -o "obj_rt/$(basename "$f" .c).o" 2>> out/rt-compile.err \
               || echo "runtime compile FAILED: $f"
           done
           head -30 out/rt-compile.err 2>/dev/null || true

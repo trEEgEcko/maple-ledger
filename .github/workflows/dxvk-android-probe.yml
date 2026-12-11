@@ -1,4 +1,4 @@
-name: DXVK Android + Turnip probe APK
+name: DXVK Android + guest D3D9 bridge + Turnip probe APK
 
 on:
   workflow_dispatch:
@@ -20,6 +20,11 @@ jobs:
           git clone --depth 1 https://github.com/trEEgEcko/TFTM2007 tftm
           mkdir -p ports
           cp -r tftm/ports/dxvk_android ports/
+          mkdir -p bridge
+          for f in d3d9_bridge.cpp d3d9_bridge.h d3d9_math.h d3d9_dds.h d3d9_bmp.h d3d9_shader.h frame_stats.h com_handle_cache.h startup_audio.h d3d9_constants.inc d3d9_gpu_trace.inc d3d9_methods.generated.inc d3d9_image_test.inc; do
+            test -f "tftm/runtime/$f" || { echo "TFTM2007 runtime/$f missing"; exit 1; }
+            cp "tftm/runtime/$f" bridge/
+          done
           rm -rf tftm
           for f in prepare.py android_wsi.cpp android_wsi.h spirv_specialize.cpp spirv_specialize.h include/vulkan_android.h; do
             test -f "ports/dxvk_android/$f" || { echo "TFTM2007 ports/dxvk_android missing $f"; exit 1; }
@@ -39,6 +44,126 @@ jobs:
           git clone https://github.com/Joshua-Ashton/dxvk-native external/dxvk-native
           git -C external/dxvk-native checkout c8dc91fabd00cac11d697ccf07426e798393cd40
           git -C external/dxvk-native rev-parse HEAD
+
+      - name: Write guest D3D9 adapter
+        run: |
+          cat > bridge/tfd_gfx_adapter.cpp <<'EOF'
+          // Generic guest32 -> native D3D9 adapter around the TFTM2007 bridge. No game-specific code.
+          #include "d3d9_bridge.h"
+          #include <sys/mman.h>
+          #include <cstdint>
+          #include <cstdio>
+          #include <cstdarg>
+          #include <cstring>
+          #include <chrono>
+          #include <exception>
+          #include <initializer_list>
+          #include <string>
+
+          extern "C" {
+          void tf_android_suspend_device(void *) {}
+          void tf_android_suspend_swapchain(void *) {}
+          void tf_audio_service(void) {}
+          void *dxvkAndroidGetWindowHandle(void);
+          }
+
+          static const uint32_t VA_BASE = 0x7F900000u, NMETH = 128;
+          extern "C" uint32_t tf_d3d9_method_address(uint32_t kind, uint32_t method) { return VA_BASE + (kind * NMETH + method) * 8u; }
+
+          static std::string g_err;
+          static void (*g_logger)(const char *) = nullptr;
+          static void lg(const char *f, ...) {
+            char b[1024]; va_list a; va_start(a, f); vsnprintf(b, sizeof b, f, a); va_end(a);
+            std::fprintf(stderr, "[gfx] %s\n", b); if (g_logger) g_logger(b);
+          }
+          extern "C" void tfd_gfx_set_logger(void (*cb)(const char *)) { g_logger = cb; }
+          extern "C" const char *tfd_gfx_last_error(void) { return g_err.c_str(); }
+
+          extern "C" int tfd_gfx_init(void *base, uint64_t limit, uint32_t (*alloc)(uint32_t), void (*rel)(uint32_t), void *(*win)(void)) {
+            try { tf_d3d9_configure(base, limit, alloc, rel, win ? win : dxvkAndroidGetWindowHandle); return 1; }
+            catch (const std::exception &e) { g_err = e.what(); return 0; }
+          }
+          extern "C" uint32_t tfd_gfx_create(uint32_t sdk) {
+            try { return tf_d3d9_create(sdk); } catch (const std::exception &e) { g_err = e.what(); return 0; }
+          }
+          extern "C" uint32_t tfd_gfx_call(uint32_t va, const uint32_t *args, uint32_t *argc, int *fatal) {
+            *fatal = 0; *argc = 0;
+            if (va < VA_BASE) { *fatal = 1; g_err = "not a D3D9 method address"; return 0; }
+            uint32_t idx = (va - VA_BASE) / 8u;
+            try { return tf_d3d9_dispatch(idx / NMETH, idx % NMETH, args, argc); }
+            catch (const std::exception &e) { *fatal = 1; g_err = e.what(); return 0; }
+            catch (...) { *fatal = 1; g_err = "unknown exception"; return 0; }
+          }
+          extern "C" uint32_t tfd_gfx_d3dx(uint32_t op, const uint32_t *args, uint32_t *argc, int *fatal) {
+            *fatal = 0; *argc = 0;
+            try { return tf_d3dx9_dispatch(op, args, argc); }
+            catch (const std::exception &e) { *fatal = 1; g_err = e.what(); return 0; }
+            catch (...) { *fatal = 1; g_err = "unknown exception"; return 0; }
+          }
+
+          // ---- self-test with a private guest arena (no game): CreateDevice, texture lock, Clear/Present loop ----
+          static uint8_t *s_arena; static uint32_t s_next = 0x1000; static const uint32_t S_SIZE = 64u << 20;
+          static uint32_t s_alloc(uint32_t n) { n = (n + 15u) & ~15u; if (s_next + n > S_SIZE) return 0; uint32_t p = s_next; s_next += n; std::memset(s_arena + p, 0, n); return p; }
+          static void s_free(uint32_t) {}
+          #define M32(a) (*(uint32_t *)(s_arena + (a)))
+
+          extern "C" uint32_t tfd_gfx_smoke(uint32_t width, uint32_t height) {
+            if (!s_arena) {
+              s_arena = (uint8_t *)mmap(nullptr, S_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+              if (s_arena == MAP_FAILED) { lg("smoke: mmap failed"); return 0x8007000eu; }
+            }
+            if (!tfd_gfx_init(s_arena, S_SIZE, s_alloc, s_free, nullptr)) { lg("smoke: init failed: %s", g_err.c_str()); return 0x80004005u; }
+            auto call = [&](uint32_t obj, uint32_t idx, std::initializer_list<uint32_t> rest, const char *name) -> uint32_t {
+              uint32_t a[16] = {0}, argc = 0, n = 1; int fatal = 0; a[0] = obj;
+              for (auto v : rest) a[n++] = v;
+              uint32_t va = M32(M32(obj) + 4 * idx);
+              uint32_t r = tfd_gfx_call(va, a, &argc, &fatal);
+              if (fatal) { lg("%s FATAL: %s", name, g_err.c_str()); throw 1; }
+              if (argc != n) lg("%s: bridge consumed %u args, passed %u", name, argc, n);
+              return r;
+            };
+            try {
+              uint32_t d3d = tfd_gfx_create(32);
+              lg("smoke: d3d9 handle 0x%08x", d3d);
+              if (!d3d) { lg("smoke: create failed: %s", g_err.c_str()); return 0x8876086au; }
+              uint32_t pp = s_alloc(128), dev_out = pp + 64;
+              M32(pp) = width; M32(pp + 4) = height; M32(pp + 8) = 22; M32(pp + 12) = 1;
+              M32(pp + 24) = 1; M32(pp + 32) = 1; M32(pp + 36) = 1; M32(pp + 40) = 75; M32(pp + 52) = 1;
+              uint32_t hr = call(d3d, 16, {0, 1, 0, 0x40, pp, dev_out}, "CreateDevice");
+              uint32_t dev = M32(dev_out);
+              lg("smoke: CreateDevice hr=0x%08x dev=0x%08x", hr, dev);
+              if ((int32_t)hr < 0 || !dev) return hr ? hr : 0x80004005u;
+              // texture create + lock + write + unlock
+              uint32_t tex_out = pp + 72, lr = pp + 80;
+              hr = call(dev, 23, {64, 64, 1, 0, 21, 1, tex_out, 0}, "CreateTexture");
+              uint32_t tex = M32(tex_out);
+              lg("smoke: CreateTexture hr=0x%08x tex=0x%08x", hr, tex);
+              if ((int32_t)hr < 0 || !tex) return hr ? hr : 0x80004005u;
+              hr = call(tex, 19, {0, lr, 0, 0}, "Texture.LockRect");
+              uint32_t pitch = M32(lr), bits = M32(lr + 4);
+              lg("smoke: LockRect hr=0x%08x pitch=%u bits=0x%08x", hr, pitch, bits);
+              if ((int32_t)hr < 0 || !bits) return hr ? hr : 0x80004005u;
+              for (uint32_t y = 0; y < 64; y++) for (uint32_t x = 0; x < 64; x++) M32(bits + y * pitch + x * 4) = 0xFF000000u | (x * 4) << 16 | (y * 4) << 8;
+              hr = call(tex, 20, {0}, "Texture.UnlockRect");
+              lg("smoke: UnlockRect hr=0x%08x", hr);
+              if ((int32_t)hr < 0) return hr;
+              call(tex, 2, {}, "Texture.Release");
+              // clear/present loop
+              auto t0 = std::chrono::steady_clock::now(); uint32_t ok = 0; uint32_t last = 0;
+              for (uint32_t f = 0; f < 180; f++) {
+                uint32_t c = 0xFF000000u | ((f * 255 / 180) << 16) | (((180 - f) * 255 / 180) << 8) | 0x80;
+                call(dev, 41, {}, "BeginScene");
+                hr = call(dev, 43, {0, 0, 3, c, 0x3f800000u, 0}, "Clear");
+                call(dev, 42, {}, "EndScene");
+                last = call(dev, 17, {0, 0, 0, 0}, "Present");
+                if ((int32_t)hr >= 0 && (int32_t)last >= 0) ok++;
+              }
+              double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+              lg("smoke: %u/180 frames ok in %.2fs (%.1f fps) last Present hr=0x%08x", ok, sec, ok / sec, last);
+              return ok == 180 ? 0u : 0x80004005u;
+            } catch (...) { lg("smoke: aborted: %s", g_err.c_str()); return 0x80004005u; }
+          }
+          EOF
 
       - name: Write build script
         run: |
@@ -137,8 +262,10 @@ jobs:
           extern "C" __attribute__((visibility("default"))) void dxvkAndroidInstallTerminateHandler(void (*cb)(const char*)) { g_cb = cb; std::set_terminate(term_handler); }
           """.replace("\n          ", "\n"))
           srcs += [wrap]
+          BR = ROOT / "bridge"
+          srcs += [BR / "d3d9_bridge.cpp", BR / "tfd_gfx_adapter.cpp"]
           incs = [prepared, prepared / "include", prepared / "src/util", prepared / "include/native", prepared / "include/native/windows",
-                  prepared / "include/native/directx", prepared / "generated", PORT, spv_src / "include"]
+                  prepared / "include/native/directx", prepared / "generated", PORT, spv_src / "include", BR]
           common = ["--target=" + TRIPLE, "-fPIC", "-O2", "-g0", "-fno-strict-aliasing", "-ffunction-sections", "-fdata-sections",
                     "-DDXVK_NATIVE", "-DDXVK_PLATFORM_LINUX", "-DDXVK_WSI_ANDROID", "-DVK_USE_PLATFORM_ANDROID_KHR", "-DNOMINMAX",
                     "-Wno-deprecated-declarations", "-Wno-unused-private-field", "-Wno-microsoft-exception-spec", "-Wno-ignored-attributes"]
@@ -170,7 +297,7 @@ jobs:
 
           # 6. verify exports
           syms = run([NM, "-D", "--defined-only", so])
-          need = ["Direct3DCreate9", "dxvkAndroidSetWindow", "dxvkAndroidGetWindowHandle", "dxvkAndroidSetRenderSize", "dxvkAndroidSetGetInstanceProcAddr", "dxvkAndroidInstallTerminateHandler"]
+          need = ["Direct3DCreate9", "dxvkAndroidSetWindow", "dxvkAndroidGetWindowHandle", "dxvkAndroidSetRenderSize", "dxvkAndroidSetGetInstanceProcAddr", "dxvkAndroidInstallTerminateHandler", "tfd_gfx_init", "tfd_gfx_create", "tfd_gfx_call", "tfd_gfx_d3dx", "tfd_gfx_smoke", "tf_d3d9_set_custom_mode"]
           found = {n: (n in syms) for n in need}
           print("EXPORTS", json.dumps(found), flush=True)
           summary = {"status": "built", "revision": recipe.PIN, "shared_sha256": sha(so), "shared_bytes": so.stat().st_size,
@@ -309,6 +436,16 @@ jobs:
             if (W <= 0 || H <= 0) { W = 1280; H = 720; }
             L("window %dx%d", W, H);
             setwin(win); setsize(W, H);
+            auto smoke = (uint32_t (*)(uint32_t, uint32_t))dlsym(lib, "tfd_gfx_smoke");
+            auto setlog = (void (*)(void (*)(const char *)))dlsym(lib, "tfd_gfx_set_logger");
+            if (smoke) {
+              if (setlog) setlog([](const char *m) { L("%s", m); });
+              L("running guest-bridge smoke (tfd_gfx_smoke)");
+              uint32_t st = smoke(W, H);
+              L("bridge smoke status=0x%08X", st);
+              L("RESULT: %s", st == 0 ? "PASS (guest bridge)" : "FAIL (guest bridge)");
+              return;
+            }
 
             L("Direct3DCreate9...");
             Obj d3d = create9(32);
@@ -439,6 +576,7 @@ jobs:
             <application android:label="TFD Probe" android:extractNativeLibs="true" android:hasCode="true">
               <activity android:name=".MainActivity" android:exported="true"
                         android:theme="@android:style/Theme.DeviceDefault.NoActionBar.Fullscreen"
+                        android:screenOrientation="sensorLandscape"
                         android:configChanges="orientation|screenSize|keyboardHidden">
                 <intent-filter>
                   <action android:name="android.intent.action.MAIN"/>
