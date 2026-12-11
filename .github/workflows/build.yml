@@ -323,7 +323,7 @@ jobs:
             $CC -o out/tfd_run $LIFT_OBJS $RT_OBJS -lm -ldl -lpthread 2> out/link.err && L=ok || L=FAILED
             OUT=out/tfd_run
           else
-            $CC -shared -o out/libtfd.so $LIFT_OBJS $RT_OBJS -lm -ldl -llog -Wl,--unresolved-symbols=ignore-all -Wl,-z,notext 2> out/link.err && L=ok || L=FAILED
+            $CC -shared -o out/libtfd.so $LIFT_OBJS $RT_OBJS -lm -ldl -llog -Wl,--unresolved-symbols=ignore-all -Wl,-z,text 2> out/link.err && L=ok || L=FAILED
             OUT=out/libtfd.so
             if [ -f "$OUT" ]; then "$BIN/llvm-strip" --strip-unneeded "$OUT"; fi
           fi
@@ -368,4 +368,4 @@ jobs:
         with:
           name: cache-data
           path: bundle.enc
-          retention-days: 1
+          retention-days: 3
