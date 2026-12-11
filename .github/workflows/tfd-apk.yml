@@ -72,6 +72,7 @@ jobs:
           static std::string g_native, g_files, g_game, g_logdir;
           static ANativeWindow *g_win;
           static bool g_started;
+          static void (*volatile g_pad_set)(uint32_t, uint32_t, uint32_t, int32_t, int32_t, int32_t, int32_t);
 
           static void L(const char *f, ...) {
             char b[1500]; va_list a; va_start(a, f); vsnprintf(b, sizeof b, f, a); va_end(a);
@@ -136,7 +137,7 @@ jobs:
             setenv("TFD_ROOT", g_game.c_str(), 1);
             setenv("TFD_GFX_LIB", dx.c_str(), 1);
             setenv("DXVK_LOG_LEVEL", "info", 0);
-            setenv("DXVK_HUD", "fps,drawcalls,pipelines,compiler,version", 0);
+            setenv("DXVK_HUD", "fps", 0);
             setenv("DXVK_LOG_PATH", g_logdir.c_str(), 1);
             setenv("DXVK_STATE_CACHE_PATH", g_files.c_str(), 1);
             setenv("XDG_CACHE_HOME", g_files.c_str(), 1);
@@ -147,6 +148,8 @@ jobs:
             L("loading libtfd.so ...");
             void *game = dlopen((g_native + "/libtfd.so").c_str(), RTLD_NOW | RTLD_GLOBAL);
             if (!game) { L("FATAL: dlopen libtfd.so: %s", dlerror()); return nullptr; }
+            g_pad_set = (void (*)(uint32_t, uint32_t, uint32_t, int32_t, int32_t, int32_t, int32_t))dlsym(game, "tfd_pad_set");
+            L("tfd_pad_set %s", g_pad_set ? "found" : "MISSING (no controller input)");
             auto gmain = (int (*)(int, char **))dlsym(game, "main");
             if (!gmain) { L("FATAL: libtfd.so has no main"); return nullptr; }
             char *av[] = {(char *)"tfd", (char *)exe.c_str(), nullptr};
@@ -156,7 +159,12 @@ jobs:
             return nullptr;
           }
 
-          extern "C" JNIEXPORT void JNICALL Java_com_treegecko_tfd_MainActivity_nativeStart(JNIEnv *env, jobject, jobject surface, jstring jn, jstring jf, jstring jg, jstring jl) {
+          extern "C" JNIEXPORT void JNICALL Java_com_treegecko_tfd_MainActivity_nativePad(JNIEnv *, jobject, jint b, jint lt, jint rt, jint lx, jint ly, jint rx, jint ry) {
+              auto f = g_pad_set;
+              if (f) f((uint32_t)b, (uint32_t)lt, (uint32_t)rt, lx, ly, rx, ry);
+            }
+
+            extern "C" JNIEXPORT void JNICALL Java_com_treegecko_tfd_MainActivity_nativeStart(JNIEnv *env, jobject, jobject surface, jstring jn, jstring jf, jstring jg, jstring jl) {
             if (g_started) return;
             g_started = true;
             auto get = [&](jstring s) { const char *c = env->GetStringUTFChars(s, nullptr); std::string r = c; env->ReleaseStringUTFChars(s, c); return r; };
@@ -174,8 +182,12 @@ jobs:
           package com.treegecko.tfd;
 
           import android.app.Activity;
+          import android.content.Context;
           import android.content.Intent;
+          import android.graphics.Canvas;
           import android.graphics.Color;
+          import android.graphics.Paint;
+          import android.graphics.RectF;
           import android.net.Uri;
           import android.os.Bundle;
           import android.os.Environment;
@@ -183,31 +195,37 @@ jobs:
           import android.os.Looper;
           import android.os.Process;
           import android.provider.Settings;
+          import android.view.InputDevice;
+          import android.view.KeyEvent;
+          import android.view.MotionEvent;
           import android.view.SurfaceHolder;
           import android.view.SurfaceView;
           import android.view.View;
           import android.view.WindowManager;
           import android.widget.FrameLayout;
           import android.widget.TextView;
-          import java.io.ByteArrayOutputStream;
           import java.io.File;
-          import java.io.FileInputStream;
           import java.io.RandomAccessFile;
 
           public class MainActivity extends Activity implements SurfaceHolder.Callback {
             static { System.loadLibrary("tfdhost"); }
             native void nativeStart(android.view.Surface surface, String nativeDir, String filesDir, String gameDir, String logDir);
+            native void nativePad(int buttons, int lt, int rt, int lx, int ly, int rx, int ry);
 
-            TextView tv;
-            SurfaceHolder holder;
-            boolean surfaceReady, started, askedPermission;
+            static final int DU = 0x0001, DD = 0x0002, DL = 0x0004, DR = 0x0008, ST = 0x0010, BK = 0x0020, L3 = 0x0040, R3 = 0x0080,
+                LB = 0x0100, RB = 0x0200, BA = 0x1000, BB = 0x2000, BX = 0x4000, BY = 0x8000;
+
+            TextView tv; PadView pad; SurfaceHolder holder;
+            boolean surfaceReady, started, askedPermission, physical;
             final Handler h = new Handler(Looper.getMainLooper());
+            int pBtn, pLt, pRt, pLx, pLy, pRx, pRy;      // physical gamepad
+            int tBtn, tLt, tRt, tLx, tLy, tRx, tRy;      // touch overlay
 
-            String logDir() {
-              File d = new File(Environment.getExternalStorageDirectory(), "TFD-Recomp");
-              d.mkdirs();
-              return d.getAbsolutePath();
+            void pushPad() {
+              nativePad(pBtn | tBtn, Math.max(pLt, tLt), Math.max(pRt, tRt), pLx != 0 ? pLx : tLx, pLy != 0 ? pLy : tLy, pRx != 0 ? pRx : tRx, pRy != 0 ? pRy : tRy);
             }
+
+            String logDir() { File d = new File(Environment.getExternalStorageDirectory(), "TFD-Recomp"); d.mkdirs(); return d.getAbsolutePath(); }
 
             String findGame() {
               File pref = new File("/storage/emulated/0/TRANSFORMERS - Devastation");
@@ -241,14 +259,14 @@ jobs:
               sv.getHolder().addCallback(this);
               root.addView(sv, new FrameLayout.LayoutParams(-1, -1));
               tv = new TextView(this);
-              tv.setTextColor(Color.WHITE); tv.setBackgroundColor(0x88000000); tv.setTextSize(9);
+              tv.setTextColor(Color.WHITE); tv.setBackgroundColor(0xAA000000); tv.setTextSize(9);
               tv.setPadding(12, 8, 12, 8); tv.setText("starting...");
               root.addView(tv, new FrameLayout.LayoutParams(-2, -2));
-              root.setOnClickListener(new View.OnClickListener() { public void onClick(View v) {
-                tv.setVisibility(tv.getVisibility() == View.VISIBLE ? View.GONE : View.VISIBLE); } });
+              pad = new PadView(this);
+              root.addView(pad, new FrameLayout.LayoutParams(-1, -1));
               setContentView(root);
               h.post(new Runnable() { public void run() {
-                if (started) tv.setText(tail(60000, 30));
+                if (started && tv.getVisibility() == View.VISIBLE) tv.setText(tail(60000, 30));
                 h.postDelayed(this, 1000);
               } });
             }
@@ -275,11 +293,136 @@ jobs:
               started = true;
               tv.setText("starting game from " + game);
               nativeStart(holder.getSurface(), getApplicationInfo().nativeLibraryDir, getFilesDir().getAbsolutePath(), game, logDir());
+              h.postDelayed(new Runnable() { public void run() { tv.setVisibility(View.GONE); } }, 4000);
             }
 
             @Override public void surfaceCreated(SurfaceHolder hd) { holder = hd; surfaceReady = true; tryStart(); }
             @Override public void surfaceChanged(SurfaceHolder hd, int f, int w, int hh) {}
             @Override public void surfaceDestroyed(SurfaceHolder hd) { surfaceReady = false; if (started) Process.killProcess(Process.myPid()); }
+
+            // ---------- physical gamepad ----------
+            void gamepadSeen() { if (!physical) { physical = true; pad.setVisibility(View.GONE); } }
+
+            int keyBit(int k) {
+              switch (k) {
+                case KeyEvent.KEYCODE_BUTTON_A: return BA; case KeyEvent.KEYCODE_BUTTON_B: return BB;
+                case KeyEvent.KEYCODE_BUTTON_X: return BX; case KeyEvent.KEYCODE_BUTTON_Y: return BY;
+                case KeyEvent.KEYCODE_BUTTON_L1: return LB; case KeyEvent.KEYCODE_BUTTON_R1: return RB;
+                case KeyEvent.KEYCODE_BUTTON_THUMBL: return L3; case KeyEvent.KEYCODE_BUTTON_THUMBR: return R3;
+                case KeyEvent.KEYCODE_BUTTON_START: return ST; case KeyEvent.KEYCODE_BUTTON_SELECT: return BK;
+                case KeyEvent.KEYCODE_DPAD_UP: return DU; case KeyEvent.KEYCODE_DPAD_DOWN: return DD;
+                case KeyEvent.KEYCODE_DPAD_LEFT: return DL; case KeyEvent.KEYCODE_DPAD_RIGHT: return DR;
+              }
+              return 0;
+            }
+
+            boolean isPad(KeyEvent e) { return (e.getSource() & (InputDevice.SOURCE_GAMEPAD | InputDevice.SOURCE_JOYSTICK | InputDevice.SOURCE_DPAD)) != 0; }
+
+            @Override public boolean dispatchKeyEvent(KeyEvent e) {
+              int k = e.getKeyCode();
+              if (isPad(e) && (keyBit(k) != 0 || k == KeyEvent.KEYCODE_BUTTON_L2 || k == KeyEvent.KEYCODE_BUTTON_R2)) {
+                gamepadSeen();
+                boolean down = e.getAction() == KeyEvent.ACTION_DOWN;
+                if (k == KeyEvent.KEYCODE_BUTTON_L2) pLt = down ? 255 : 0;
+                else if (k == KeyEvent.KEYCODE_BUTTON_R2) pRt = down ? 255 : 0;
+                else if (down) pBtn |= keyBit(k); else pBtn &= ~keyBit(k);
+                pushPad();
+                return true;
+              }
+              return super.dispatchKeyEvent(e);
+            }
+
+            static float dz(float v) { return Math.abs(v) < 0.12f ? 0f : v; }
+            static float axis(MotionEvent e, int a) { return e.getAxisValue(a); }
+
+            @Override public boolean dispatchGenericMotionEvent(MotionEvent e) {
+              if ((e.getSource() & InputDevice.SOURCE_JOYSTICK) != 0 && e.getAction() == MotionEvent.ACTION_MOVE) {
+                gamepadSeen();
+                pLx = (int) (dz(axis(e, MotionEvent.AXIS_X)) * 32767);
+                pLy = (int) (-dz(axis(e, MotionEvent.AXIS_Y)) * 32767);
+                float rx = axis(e, MotionEvent.AXIS_Z), ry = axis(e, MotionEvent.AXIS_RZ);
+                if (rx == 0 && ry == 0) { rx = axis(e, MotionEvent.AXIS_RX); ry = axis(e, MotionEvent.AXIS_RY); }
+                pRx = (int) (dz(rx) * 32767); pRy = (int) (-dz(ry) * 32767);
+                float lt = Math.max(axis(e, MotionEvent.AXIS_LTRIGGER), axis(e, MotionEvent.AXIS_BRAKE));
+                float rt = Math.max(axis(e, MotionEvent.AXIS_RTRIGGER), axis(e, MotionEvent.AXIS_GAS));
+                if (lt > 0 || pLt != 255) pLt = (int) (lt * 255);
+                if (rt > 0 || pRt != 255) pRt = (int) (rt * 255);
+                float hx = axis(e, MotionEvent.AXIS_HAT_X), hy = axis(e, MotionEvent.AXIS_HAT_Y);
+                pBtn &= ~(DU | DD | DL | DR);
+                if (hx < -0.5f) pBtn |= DL; if (hx > 0.5f) pBtn |= DR; if (hy < -0.5f) pBtn |= DU; if (hy > 0.5f) pBtn |= DD;
+                pushPad();
+                return true;
+              }
+              return super.dispatchGenericMotionEvent(e);
+            }
+
+            // ---------- on-screen touch pad ----------
+            class PadView extends View {
+              final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG), line = new Paint(Paint.ANTI_ALIAS_FLAG), txt = new Paint(Paint.ANTI_ALIAS_FLAG);
+              float W, H, lsx, lsy, lsr, rsx, rsy, rsr, fcx, fcy, fd, fr, dpx, dpy, dpd, dpr;
+              RectF l1, l2, r1, r2, st, bk, lg;
+              boolean[] on = new boolean[16]; float stLx, stLy, stRx, stRy;
+              PadView(Context c) { super(c); fill.setStyle(Paint.Style.FILL); line.setStyle(Paint.Style.STROKE); line.setStrokeWidth(4); txt.setTextAlign(Paint.Align.CENTER); txt.setColor(Color.WHITE); }
+              @Override protected void onSizeChanged(int w, int hh, int ow, int oh) {
+                W = w; H = hh;
+                lsx = 0.115f * W; lsy = 0.70f * H; lsr = 0.15f * H;
+                rsx = 0.70f * W; rsy = 0.76f * H; rsr = 0.11f * H;
+                fcx = 0.89f * W; fcy = 0.66f * H; fd = 0.12f * H; fr = 0.075f * H;
+                dpx = 0.30f * W; dpy = 0.80f * H; dpd = 0.085f * H; dpr = 0.05f * H;
+                l2 = new RectF(0.03f * W, 0.22f * H, 0.11f * W, 0.32f * H); l1 = new RectF(0.03f * W, 0.34f * H, 0.11f * W, 0.44f * H);
+                r2 = new RectF(0.89f * W, 0.22f * H, 0.97f * W, 0.32f * H); r1 = new RectF(0.89f * W, 0.34f * H, 0.97f * W, 0.44f * H);
+                lg = new RectF(0.34f * W, 0.03f * H, 0.42f * W, 0.11f * H); bk = new RectF(0.44f * W, 0.03f * H, 0.52f * W, 0.11f * H); st = new RectF(0.54f * W, 0.03f * H, 0.62f * W, 0.11f * H);
+                txt.setTextSize(0.04f * H);
+              }
+              void circle(Canvas c, float x, float y, float r, boolean pressed, String label) {
+                fill.setColor(pressed ? 0x88FFFFFF : 0x33FFFFFF); c.drawCircle(x, y, r, fill);
+                line.setColor(0x66FFFFFF); c.drawCircle(x, y, r, line);
+                if (label != null) c.drawText(label, x, y + txt.getTextSize() / 3, txt);
+              }
+              void rect(Canvas c, RectF r, boolean pressed, String label) {
+                fill.setColor(pressed ? 0x88FFFFFF : 0x33FFFFFF); c.drawRoundRect(r, 18, 18, fill);
+                line.setColor(0x66FFFFFF); c.drawRoundRect(r, 18, 18, line);
+                c.drawText(label, r.centerX(), r.centerY() + txt.getTextSize() / 3, txt);
+              }
+              @Override protected void onDraw(Canvas c) {
+                circle(c, lsx, lsy, lsr, false, null); circle(c, lsx + stLx * lsr, lsy - stLy * lsr, lsr * 0.45f, true, null);
+                circle(c, rsx, rsy, rsr, false, null); circle(c, rsx + stRx * rsr, rsy - stRy * rsr, rsr * 0.45f, true, null);
+                circle(c, fcx, fcy + fd, fr, on[0], "A"); circle(c, fcx + fd, fcy, fr, on[1], "B");
+                circle(c, fcx - fd, fcy, fr, on[2], "X"); circle(c, fcx, fcy - fd, fr, on[3], "Y");
+                circle(c, dpx, dpy - dpd, dpr, on[4], "^"); circle(c, dpx, dpy + dpd, dpr, on[5], "v");
+                circle(c, dpx - dpd, dpy, dpr, on[6], "<"); circle(c, dpx + dpd, dpy, dpr, on[7], ">");
+                rect(c, l1, on[8], "L1"); rect(c, l2, on[9], "L2"); rect(c, r1, on[10], "R1"); rect(c, r2, on[11], "R2");
+                rect(c, st, on[12], "START"); rect(c, bk, on[13], "BACK"); rect(c, lg, false, "LOG");
+              }
+              boolean in(float x, float y, float cx, float cy, float r) { return (x - cx) * (x - cx) + (y - cy) * (y - cy) <= r * r; }
+              @Override public boolean onTouchEvent(MotionEvent e) {
+                int act = e.getActionMasked(), skip = (act == MotionEvent.ACTION_POINTER_UP || act == MotionEvent.ACTION_UP) ? e.getActionIndex() : -1;
+                if ((act == MotionEvent.ACTION_DOWN || act == MotionEvent.ACTION_POINTER_DOWN)) {
+                  int i = e.getActionIndex();
+                  if (lg.contains(e.getX(i), e.getY(i))) tv.setVisibility(tv.getVisibility() == View.VISIBLE ? View.GONE : View.VISIBLE);
+                }
+                boolean[] n = new boolean[16]; float lx = 0, ly = 0, rx = 0, ry = 0;
+                for (int i = 0; i < e.getPointerCount(); i++) {
+                  if (i == skip || act == MotionEvent.ACTION_CANCEL) continue;
+                  float x = e.getX(i), y = e.getY(i);
+                  if (in(x, y, lsx, lsy, lsr * 1.6f)) { lx = Math.max(-1f, Math.min(1f, (x - lsx) / lsr)); ly = Math.max(-1f, Math.min(1f, -(y - lsy) / lsr)); }
+                  else if (in(x, y, rsx, rsy, rsr * 1.6f)) { rx = Math.max(-1f, Math.min(1f, (x - rsx) / rsr)); ry = Math.max(-1f, Math.min(1f, -(y - rsy) / rsr)); }
+                  if (in(x, y, fcx, fcy + fd, fr * 1.3f)) n[0] = true; if (in(x, y, fcx + fd, fcy, fr * 1.3f)) n[1] = true;
+                  if (in(x, y, fcx - fd, fcy, fr * 1.3f)) n[2] = true; if (in(x, y, fcx, fcy - fd, fr * 1.3f)) n[3] = true;
+                  if (in(x, y, dpx, dpy - dpd, dpr * 1.3f)) n[4] = true; if (in(x, y, dpx, dpy + dpd, dpr * 1.3f)) n[5] = true;
+                  if (in(x, y, dpx - dpd, dpy, dpr * 1.3f)) n[6] = true; if (in(x, y, dpx + dpd, dpy, dpr * 1.3f)) n[7] = true;
+                  if (l1.contains(x, y)) n[8] = true; if (l2.contains(x, y)) n[9] = true; if (r1.contains(x, y)) n[10] = true; if (r2.contains(x, y)) n[11] = true;
+                  if (st.contains(x, y)) n[12] = true; if (bk.contains(x, y)) n[13] = true;
+                }
+                on = n; stLx = lx; stLy = ly; stRx = rx; stRy = ry;
+                int b = (n[0] ? BA : 0) | (n[1] ? BB : 0) | (n[2] ? BX : 0) | (n[3] ? BY : 0) | (n[4] ? DU : 0) | (n[5] ? DD : 0) | (n[6] ? DL : 0) | (n[7] ? DR : 0)
+                    | (n[8] ? LB : 0) | (n[10] ? RB : 0) | (n[12] ? ST : 0) | (n[13] ? BK : 0);
+                tBtn = b; tLt = n[9] ? 255 : 0; tRt = n[11] ? 255 : 0;
+                tLx = (int) (lx * 32767); tLy = (int) (ly * 32767); tRx = (int) (rx * 32767); tRy = (int) (ry * 32767);
+                pushPad(); invalidate();
+                return true;
+              }
+            }
           }
           EOF
           cat > host/AndroidManifest.xml <<'EOF'
