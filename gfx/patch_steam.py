@@ -17,7 +17,7 @@ sub("static void gzero(uint32_t va, uint32_t n);\nstatic uint64_t g_npresent;",
     "static void gzero(uint32_t va, uint32_t n);\nstatic void put64(uint32_t va, uint64_t v);\nstatic uint64_t g_npresent;")
 sub("    g_esp += 4 + 4u * steam_argc[i][m];\n}",
     """    if (i == 0) {                                   /* ISteamApps */
-        if (m == 0 || m == 6 || m == 7) g_eax = 1;  /* BIsSubscribed, BIsSubscribedApp, BIsDlcInstalled */
+        if (m == 0 || m == 6 || m == 7 || m == 19) g_eax = 1;  /* BIsSubscribed, BIsSubscribedApp, BIsDlcInstalled, BIsAppInstalled */\n        else if (m == 18) { uint32_t fb = A(1), fc = A(2); if (fb && fc > 8) { strcpy((char *)HP(fb), "C:\\\\TFD"); g_eax = 7; } }   /* GetAppInstallDir */\n        else if (m == 20 && A(0)) { put64(A(0), 0x0110000100000001ull); g_eax = A(0); }   /* GetAppOwner (CSteamID via sret) */
         else if (m == 4 || m == 5) { static uint32_t lang2; if (!lang2) lang2 = gstr("english"); g_eax = lang2; }
     }
     if (i == 3) {                                   /* ISteamUser */
@@ -28,8 +28,8 @@ sub("    g_esp += 4 + 4u * steam_argc[i][m];\n}",
 }""")
 sub("memcpy(steam_argc[5], dd, sizeof dd); }",
     "memcpy(steam_argc[5], dd, sizeof dd); }\n"
-    "    /* ISteamApps: 6 BIsSubscribedApp(1) 7 BIsDlcInstalled(1) 8 GetEarliestPurchaseUnixTime(1) 11 BGetDLCDataByIndex(5) 12 InstallDLC(1) 13 UninstallDLC(1) 14 RequestAppProofOfPurchaseKey(1) 15 GetCurrentBetaName(2) */\n"
-    "    { static const uint8_t ap[16] = {0,0,0,0,0,0,1,1,1,0,0,5,1,1,1,2}; memcpy(steam_argc[0], ap, sizeof ap); }\n"
+    "    /* ISteamApps: 6 BIsSubscribedApp(1) 7 BIsDlcInstalled(1) 8 GetEarliestPurchaseUnixTime(1) 11 BGetDLCDataByIndex(5) 12 InstallDLC(1) 13 UninstallDLC(1) 14 RequestAppProofOfPurchaseKey(1) 15 GetCurrentBetaName(2) 16 MarkContentCorrupt(1) 17 GetInstalledDepots(2) 18 GetAppInstallDir(3) 19 BIsAppInstalled(1) 20 GetAppOwner(sret 1) 21 GetLaunchQueryParam(1) */\n"
+    "    { static const uint8_t ap[22] = {0,0,0,0,0,0,1,1,1,0,0,5,1,1,1,2,1,2,3,1,1,1}; memcpy(steam_argc[0], ap, sizeof ap); }\n"
     "    steam_argc[3][2] = 1;                       /* ISteamUser::GetSteamID has a hidden sret pointer */")
 sub("static const hent HT[] = {",
     """I(FindFirstFileExAG) {
@@ -57,5 +57,7 @@ I(FileTimeToSystemTimeG) {
 static const hent HT[] = {""")
 sub('    { "FlushFileBuffers", 1, 0, i_Ret1 },\n',
     '    { "FlushFileBuffers", 1, 0, i_Ret1 },\n    { "FindFirstFileExA", 6, 0, i_FindFirstFileExAG }, { "FileTimeToSystemTime", 2, 0, i_FileTimeToSystemTimeG },\n')
+sub("static void gsched(void) {\n    gthr_ensure();\n",
+    "static void gsched(void) {\n    gthr_ensure();\n    { static uint64_t xa_last; uint64_t xn = now_ns(); if (xn - xa_last > 4000000ull) { xa_last = xn; xa_pump_all(); } }   /* keep Wwise's XAudio2 callbacks flowing */\n")
 open(p, "w", encoding="utf-8").write(s)
 print("patched", p)
