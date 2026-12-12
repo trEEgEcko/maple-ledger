@@ -17,12 +17,12 @@ sub("static void gzero(uint32_t va, uint32_t n);\nstatic uint64_t g_npresent;",
     "static void gzero(uint32_t va, uint32_t n);\nstatic void put64(uint32_t va, uint64_t v);\nstatic uint64_t g_npresent;")
 sub("    g_esp += 4 + 4u * steam_argc[i][m];\n}",
     """    if (i == 0) {                                   /* ISteamApps */
-        if (m == 0 || m == 6 || m == 7 || m == 19) g_eax = 1;  /* BIsSubscribed, BIsSubscribedApp, BIsDlcInstalled, BIsAppInstalled */\n        else if (m == 18) { uint32_t fb = A(1), fc = A(2); if (fb && fc > 8) { strcpy((char *)HP(fb), "C:\\\\TFD"); g_eax = 7; } }   /* GetAppInstallDir */\n        else if (m == 20 && A(0)) { put64(A(0), 0x0110000100000001ull); g_eax = A(0); }   /* GetAppOwner (CSteamID via sret) */
+        if (m == 0 || m == 6 || m == 7 || m == 19) g_eax = 1;  /* BIsSubscribed, BIsSubscribedApp, BIsDlcInstalled, BIsAppInstalled */\n        else if (m == 18) { uint32_t fb = A(1), fc = A(2); if (fb && fc > 8) { strcpy((char *)HP(fb), "C:\\\\TFD"); g_eax = 7; } }   /* GetAppInstallDir */\n        else if (m == 20 && A(0)) { put64(A(0), ({ const char *se = getenv(\"TFD_STEAMID\"); (se && *se) ? (uint64_t)strtoull(se, 0, 0) : 0x0110000100000001ull; })); g_eax = A(0); }   /* GetAppOwner (CSteamID via sret) */
         else if (m == 4 || m == 5) { static uint32_t lang2; if (!lang2) lang2 = gstr("english"); g_eax = lang2; }
     }
     if (i == 3) {                                   /* ISteamUser */
         if (m == 0 || m == 1) g_eax = 1;            /* GetHSteamUser, BLoggedOn */
-        else if (m == 2 && A(0)) { put64(A(0), 0x0110000100000001ull); g_eax = A(0); }   /* GetSteamID: CSteamID returned via hidden pointer */
+        else if (m == 2 && A(0)) { put64(A(0), ({ const char *se = getenv(\"TFD_STEAMID\"); (se && *se) ? (uint64_t)strtoull(se, 0, 0) : 0x0110000100000001ull; })); g_eax = A(0); }   /* GetSteamID: CSteamID returned via hidden pointer */
     }
     g_esp += 4 + 4u * steam_argc[i][m];
 }""")
