@@ -73,6 +73,11 @@ jobs:
           echo "GFXFLAG=-DTFD_REAL_D3D9" >> "$GITHUB_ENV"
           echo "real D3D9 glue applied"
 
+      - name: Steam / FindFirstFileEx runtime fixes (all targets)
+        run: |
+          test -f gfx/patch_steam.py || { echo "Missing gfx/patch_steam.py in the repo"; exit 1; }
+          python3 gfx/patch_steam.py runtime/tfd_runtime.c || { echo "steam patch failed: runtime differs from expected"; exit 1; }
+
       - name: Android arm64 context-switch shim (bionic has no ucontext)
         if: ${{ inputs.target == 'android' }}
         run: |
