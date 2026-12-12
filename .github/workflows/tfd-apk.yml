@@ -232,6 +232,10 @@ jobs:
               if (new File(pref, "TransformersDevastation.exe").exists()) return pref.getAbsolutePath();
               File[] fs = new File("/storage/emulated/0").listFiles();
               if (fs != null) for (File f : fs) if (f.isDirectory() && new File(f, "TransformersDevastation.exe").exists()) return f.getAbsolutePath();
+              if (fs != null) for (File f : fs) if (f.isDirectory()) {
+                File[] sub = f.listFiles();
+                if (sub != null) for (File g : sub) if (g.isDirectory() && new File(g, "TransformersDevastation.exe").exists()) return g.getAbsolutePath();
+              }
               return null;
             }
 
@@ -254,7 +258,14 @@ jobs:
             @Override protected void onCreate(Bundle b) {
               super.onCreate(b);
               getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+              WindowManager.LayoutParams wlp = getWindow().getAttributes();
+              wlp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
+              getWindow().setAttributes(wlp);
+              getWindow().addFlags(WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS | WindowManager.LayoutParams.FLAG_FULLSCREEN);
+              getWindow().setDecorFitsSystemWindows(false);
               FrameLayout root = new FrameLayout(this);
+              root.setFitsSystemWindows(false);
+              root.setOnApplyWindowInsetsListener(new View.OnApplyWindowInsetsListener() { public android.view.WindowInsets onApplyWindowInsets(View v, android.view.WindowInsets i) { return android.view.WindowInsets.CONSUMED; } });
               SurfaceView sv = new SurfaceView(this);
               sv.getHolder().addCallback(this);
               root.addView(sv, new FrameLayout.LayoutParams(-1, -1));
