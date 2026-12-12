@@ -59,5 +59,26 @@ sub('    { "FlushFileBuffers", 1, 0, i_Ret1 },\n',
     '    { "FlushFileBuffers", 1, 0, i_Ret1 },\n    { "FindFirstFileExA", 6, 0, i_FindFirstFileExAG }, { "FileTimeToSystemTime", 2, 0, i_FileTimeToSystemTimeG },\n')
 sub("static void gsched(void) {\n    gthr_ensure();\n",
     "static void gsched(void) {\n    gthr_ensure();\n    static int xa_sp = -1; if (xa_sp < 0) { const char *xe = getenv(\"TFD_XA_PUMP\"); xa_sp = (xe && *xe == '1'); }\n    if (xa_sp && g_cur_t == 0 && g_thr[0].state == 1) { static uint64_t xa_last; uint64_t xn = now_ns(); if (xn - xa_last > 4000000ull) { xa_last = xn; xa_pump_all(); } }   /* keep Wwise's XAudio2 callbacks flowing (main thread only) */\n")
+
+# --- dump the guest state when the game calls UnhandledExceptionFilter (e.g. /GS cookie failure -> 0xC0000409) ---
+sub("I(SetUnhandledExceptionFilter) { return 0; }", "static void tfd_dump_state(const char *why);\nI(SetUnhandledExceptionFilter) { return 0; }")
+sub("I(UnhandledExceptionFilter)    { return 1; }", "I(UnhandledExceptionFilter)    { tfd_dump_state(\"UnhandledExceptionFilter\"); return 1; }")
+sub("static void on_fault(int sig, siginfo_t *si, void *uc) {", """static void tfd_dump_state(const char *why) {
+    L("[state] %s guest_func=0x%08X thread=%d", why, g_cur_func, g_cur_t);
+    L("  eax=%08X ecx=%08X edx=%08X ebx=%08X esp=%08X ebp=%08X esi=%08X edi=%08X", g_eax, g_ecx, g_edx, g_ebx, g_esp, g_ebp, g_esi, g_edi);
+    if (g_esp >= 0x1000u && g_esp < ARENA_SIZE - 256u) for (int k = 0; k < 24; k++) L("    [esp+%02X] = %08X", k * 4, MEM32(g_esp + k * 4));
+    dump_fring(g_cur_t, 40);
+    L("  code-looking stack words (likely return chain):");
+    for (uint32_t a = g_esp, n = 0; a >= STACK_LO && a < STACK_HI - 4 && a < g_esp + 0x1000 && n < 24; a += 4) {
+        uint32_t v = MEM32(a);
+        if (v >= 0x002D1000u && v < 0x007A4000u) { L("    [esp+%03X] = %08X", a - g_esp, v); n++; }
+    }
+    L("  last imports:");
+    for (unsigned k = 0; k < 16 && k < g_ring_n; k++) { unsigned idx = g_ring[(g_ring_n - 1 - k) & 31]; L("    %s!%s", tfd_imp_table[idx].dll, tfd_imp_table[idx].name); }
+    L("  last indirect calls (target <- caller):");
+    for (int k = 0; k < 16; k++) { uint32_t i = (g_icall_trace_idx - 1 - (uint32_t)k) & (ICALL_TRACE_SIZE - 1); if (g_icall_trace[i]) L("    0x%08X <- 0x%08X", g_icall_trace[i], g_icall_from[i]); }
+}
+
+static void on_fault(int sig, siginfo_t *si, void *uc) {""")
 open(p, "w", encoding="utf-8").write(s)
 print("patched", p)
