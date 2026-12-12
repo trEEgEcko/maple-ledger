@@ -58,6 +58,6 @@ static const hent HT[] = {""")
 sub('    { "FlushFileBuffers", 1, 0, i_Ret1 },\n',
     '    { "FlushFileBuffers", 1, 0, i_Ret1 },\n    { "FindFirstFileExA", 6, 0, i_FindFirstFileExAG }, { "FileTimeToSystemTime", 2, 0, i_FileTimeToSystemTimeG },\n')
 sub("static void gsched(void) {\n    gthr_ensure();\n",
-    "static void gsched(void) {\n    gthr_ensure();\n    { static uint64_t xa_last; uint64_t xn = now_ns(); if (xn - xa_last > 4000000ull) { xa_last = xn; xa_pump_all(); } }   /* keep Wwise's XAudio2 callbacks flowing */\n")
+    "static void gsched(void) {\n    gthr_ensure();\n    if (g_cur_t == 0 && g_thr[0].state == 1) { static uint64_t xa_last; uint64_t xn = now_ns(); if (xn - xa_last > 4000000ull) { xa_last = xn; xa_pump_all(); } }   /* keep Wwise's XAudio2 callbacks flowing (main thread only) */\n")
 open(p, "w", encoding="utf-8").write(s)
 print("patched", p)
