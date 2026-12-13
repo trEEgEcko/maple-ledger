@@ -18,6 +18,12 @@ on:
       callers:
         description: "Function addresses (hex): list every call site and every pointer reference to them"
         default: "777AD0 774BA0 767270 7655E0"
+      focus_c:
+        description: "Guest function addresses (hex) whose generated C source is dumped into out/focus_c.txt"
+        default: "6A7580 760800 760310"
+      gen_only:
+        description: "true = stop after lift + focus dumps (skip compile/link, much faster; for reading only)"
+        default: "false"
       include_obj:
         description: "Put obj/*.o in the encrypted bundle (true = big upload, only for disassembly)"
         default: "false"
@@ -241,7 +247,39 @@ jobs:
           PY
           ls -l out/focus.txt 2>/dev/null || true
 
+      - name: Focus C source (lifter output of chosen functions)
+        if: always()
+        env:
+          FOCUS_C: ${{ inputs.focus_c }}
+        run: |
+          set +x
+          python - <<'PY' || echo "focus_c failed"
+          import glob, os, re
+          out = open('out/focus_c.txt', 'w')
+          files = sorted(glob.glob('out/gen/*.c'))
+          for a in os.environ.get('FOCUS_C', '').split():
+              va = int(a, 16)
+              pat = re.compile(r'^(static\s+)?void\s+sub_%08X\s*\(void\)\s*\{' % va)
+              found = False
+              for f in files:
+                  lines = open(f, errors='replace').read().split('\n')
+                  for i, l in enumerate(lines):
+                      if pat.match(l):
+                          j = i
+                          while j < len(lines) and lines[j] != '}' and j - i < 3000:
+                              j += 1
+                          out.write('\n===== C sub_%08X (%s) =====\n' % (va, os.path.basename(f)))
+                          out.write('\n'.join(lines[i:j + 1]) + '\n')
+                          found = True
+                          break
+                  if found: break
+              if not found: out.write('\n===== C sub_%08X NOT FOUND =====\n' % va)
+          out.close()
+          PY
+          ls -l out/focus_c.txt 2>/dev/null || true
+
       - name: Compile
+        if: ${{ inputs.gen_only != 'true' }}
         run: |
           set +x
           if [ "$TARGET" = "x86" ]; then
@@ -286,7 +324,7 @@ jobs:
           echo "failed files: $(sort -u obj/failed.txt | wc -l)"
 
       - name: Link
-        if: always()
+        if: ${{ always() && inputs.gen_only != 'true' }}
         run: |
           set +x
           [ -n "$(ls obj/*.o 2>/dev/null)" ] || { echo "no objects"; exit 0; }
@@ -363,7 +401,7 @@ jobs:
           set +x
           rm -f obj/*.err
           OBJ=""; [ "${{ inputs.include_obj }}" = "true" ] && OBJ="obj"
-          tar -czf bundle.tar.gz $OBJ out/summary.txt out/unimplemented.txt out/compile-errors.txt out/lift.log out/pe.json out/functions.json out/dedupe.txt out/link-summary.txt out/undefined.txt out/undefined_final.txt out/duplicates.txt out/link.err out/rt-compile.err out/py.err out/run.log out/focus.txt out/libtfd.so out/tex 2>/dev/null || true
+          tar -czf bundle.tar.gz $OBJ out/summary.txt out/unimplemented.txt out/compile-errors.txt out/lift.log out/pe.json out/functions.json out/dedupe.txt out/link-summary.txt out/undefined.txt out/undefined_final.txt out/duplicates.txt out/link.err out/rt-compile.err out/py.err out/run.log out/focus.txt out/focus_c.txt out/libtfd.so out/tex 2>/dev/null || true
           openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -in bundle.tar.gz -out bundle.enc -pass env:ENC_PASS
           rm -f bundle.tar.gz
           ls -lh bundle.enc | awk '{print "bundle size:", $5}'
