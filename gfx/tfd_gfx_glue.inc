@@ -14,22 +14,47 @@ typedef struct {
 static tfd_gfx_t gfx;
 static int gfx_state;   /* 0 = not tried, 1 = ready, -1 = failed */
 
-/* guest heap with free lists: the bridge allocates/releases lock staging buffers constantly */
+/* guest heap with free lists: the bridge allocates/releases lock staging buffers constantly.
+   gfx_alloc/gfx_release are called from DXVK host threads as well as from the guest thread, so the free lists are locked,
+   double releases are ignored and a corrupted list head is detected instead of being handed out as a buffer. */
 static uint32_t gfx_free_list[32];
+static volatile int gfx_lk;
+static unsigned gfx_bad_n;
+#define GFX_LOCK()   do { while (__atomic_exchange_n(&gfx_lk, 1, __ATOMIC_ACQUIRE)) { } } while (0)
+#define GFX_UNLOCK() __atomic_store_n(&gfx_lk, 0, __ATOMIC_RELEASE)
+static int gfx_ptr_ok(uint32_t p) { return p >= HEAP_START + 32u && p < g_heap_next && !(p & 15u); }
 static uint32_t gfx_alloc(uint32_t n) {
     uint32_t sz = 32, c = 5;
     while (sz < n + 16u) { sz <<= 1; c++; }
-    if (gfx_free_list[c]) { uint32_t p = gfx_free_list[c]; gfx_free_list[c] = MEM32(p); return p; }
+    GFX_LOCK();
+    if (gfx_free_list[c]) {
+        uint32_t p = gfx_free_list[c];
+        if (!gfx_ptr_ok(p)) {
+            if (gfx_bad_n++ < 20) L("[gfxheap] corrupt free list c=%u head=0x%08X (dropped) from=0x%08X", c, p, g_cur_func);
+            gfx_free_list[c] = 0;
+        } else {
+            uint32_t nx = MEM32(p);
+            if (nx && !gfx_ptr_ok(nx)) { if (gfx_bad_n++ < 20) L("[gfxheap] corrupt next link c=%u node=0x%08X next=0x%08X (list cut) from=0x%08X", c, p, nx, g_cur_func); nx = 0; }
+            gfx_free_list[c] = nx;
+            GFX_UNLOCK();
+            return p;
+        }
+    }
+    GFX_UNLOCK();
     uint32_t b = galloc(sz);
     MEM32(b) = c;
     return b + 16u;
 }
 static void gfx_release(uint32_t p) {
     if (!p) return;
+    if (!gfx_ptr_ok(p)) { if (gfx_bad_n++ < 20) L("[gfxheap] release of foreign pointer 0x%08X ignored from=0x%08X", p, g_cur_func); return; }
     uint32_t c = MEM32(p - 16u);
-    if (c < 5 || c > 31) return;
+    if (c < 5 || c > 31) { if (gfx_bad_n++ < 20) L("[gfxheap] release with bad size class %u at 0x%08X ignored", c, p); return; }
+    GFX_LOCK();
+    if (gfx_free_list[c] == p) { GFX_UNLOCK(); if (gfx_bad_n++ < 20) L("[gfxheap] double release of 0x%08X ignored", p); return; }
     MEM32(p) = gfx_free_list[c];
     gfx_free_list[c] = p;
+    GFX_UNLOCK();
 }
 static int gfx_init(void) {
     if (gfx_state) return gfx_state > 0;
