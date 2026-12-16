@@ -30,6 +30,9 @@ on:
       gfx:
         description: "true = real D3D9 backend glue (android target only; needs gfx/ folder in repo)"
         default: "true"
+      wcov:
+        description: "true = compile lifted code with -fsanitize-coverage=trace-pc so the runtime COV watch can name the block that overwrites the TRIP slot (android only, slower game)"
+        default: "true"
 
 permissions:
   contents: read
@@ -293,6 +296,8 @@ jobs:
           # Hook at every lifted guest function entry (see __cyg_profile_func_enter in the runtime): gives the green-thread
           # scheduler a switch point inside pure guest spin loops that never call an import.
           if [ "$TARGET" = "x86" ]; then INSTR="-finstrument-functions -finstrument-functions-exclude-file-list=.h,/usr/include"; else INSTR="-finstrument-functions"; fi
+          if [ "$TARGET" != "x86" ] && [ "${{ inputs.wcov }}" = "true" ]; then INSTR="$INSTR -fsanitize-coverage=trace-pc"; fi
+          echo "INSTR=$INSTR"
           export CC OPT INC RELAX INSTR
           cat > build_one.sh <<'EOF'
           #!/bin/sh
