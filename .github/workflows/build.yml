@@ -167,6 +167,36 @@ jobs:
             || { echo "generate failed"; exit 1; }
           echo "generate done"
 
+      # The lifter produced an incomplete jump table for the backward-overlap path of the CRT memmove (0x79E6F0):
+      # self-test showed 895 of 4968 cases wrong (esp -12, esi/edi not restored, bad bytes). That breaks the
+      # insertion sort of the scene node array. Replace the function with the host memmove (same cdecl semantics).
+      - name: Patch lifted memmove
+        run: |
+          python3 - <<'PY'
+          import glob, re, sys
+          new = (
+              "void sub_0079E6F0(void) {\n"
+              "    RECOMP_ENTER(0x0079E6F0u);\n"
+              "    uint32_t _d = MEM32(esp + 4), _s = MEM32(esp + 8), _n = MEM32(esp + 12);\n"
+              "    if (_n) __builtin_memmove(&MEM8(_d), &MEM8(_s), (size_t)_n);\n"
+              "    eax = _d;\n"
+              "    RECOMP_FLAGS_OUT(); esp += 4; return;\n"
+              "}\n"
+          )
+          pat = re.compile(r'^void sub_0079E6F0\(void\) \{\n.*?^\}\n', re.S | re.M)
+          hits = 0
+          for f in sorted(glob.glob('out/gen/*.c')):
+              t = open(f, encoding='utf-8', errors='surrogateescape').read()
+              t2, n = pat.subn(lambda m: new, t)
+              if n:
+                  hits += n
+                  open(f, 'w', encoding='utf-8', errors='surrogateescape').write(t2)
+                  print('patched memmove in', f)
+          if hits != 1:
+              print('memmove patch: expected exactly 1 match, got', hits)
+              sys.exit(1)
+          PY
+
       - name: Summary (file only)
         run: |
           cd out
