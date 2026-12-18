@@ -26,6 +26,25 @@ jobs:
             cp "tftm/runtime/$f" bridge/
           done
           rm -rf tftm
+          # Real D3D9 releases a still-locked resource without complaint (implicit unlock). The game does that, the bridge treated it as fatal.
+          python3 - <<'PYEOF'
+          import sys
+          p = 'bridge/d3d9_bridge.cpp'
+          t = open(p, encoding='utf-8').read()
+          old = 'auto first=locks.lower_bound(uint64_t(args[0])<<32);\n        if(first!=locks.end()&&uint32_t(first->first>>32)==args[0])unsupported("Release of a resource with an outstanding lock");\n'
+          new = ('for(auto first=locks.lower_bound(uint64_t(args[0])<<32);first!=locks.end()&&uint32_t(first->first>>32)==args[0];first=locks.lower_bound(uint64_t(args[0])<<32)){\n'
+                 '            uint32_t sub=uint32_t(first->first);copy_lock(args[0],sub);\n'
+                 '            if(kind==Texture)static_cast<IDirect3DTexture9*>(object)->UnlockRect(sub);\n'
+                 '            else if(kind==Cube)static_cast<IDirect3DCubeTexture9*>(object)->UnlockRect(static_cast<D3DCUBEMAP_FACES>(sub/32),sub%32);\n'
+                 '            else if(kind==Surface)static_cast<IDirect3DSurface9*>(object)->UnlockRect();\n'
+                 '            else if(kind==VertexBuffer)static_cast<IDirect3DVertexBuffer9*>(object)->Unlock();\n'
+                 '            else if(kind==IndexBuffer)static_cast<IDirect3DIndexBuffer9*>(object)->Unlock();\n'
+                 '            free_lock(args[0],sub);\n        }\n')
+          if t.count(old) != 1:
+              print('release-lock patch: expected 1 match, got', t.count(old)); sys.exit(1)
+          open(p, 'w', encoding='utf-8').write(t.replace(old, new))
+          print('release-lock patch applied')
+          PYEOF
           for f in prepare.py android_wsi.cpp android_wsi.h spirv_specialize.cpp spirv_specialize.h include/vulkan_android.h; do
             test -f "ports/dxvk_android/$f" || { echo "TFTM2007 ports/dxvk_android missing $f"; exit 1; }
           done
