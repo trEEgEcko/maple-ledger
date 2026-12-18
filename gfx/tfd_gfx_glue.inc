@@ -70,6 +70,16 @@ static int gfx_init(void) {
     *(void **)&gfx.window_handle = dlsym(h, "dxvkAndroidGetWindowHandle");
     if (!gfx.init || !gfx.create || !gfx.call || !gfx.d3dx || !gfx.last_error) { L("[gfx] backend exports missing"); return 0; }
     if (!gfx.init(g_arena, ARENA_SIZE, gfx_alloc, gfx_release, gfx.window_handle)) { L("[gfx] init failed: %s", gfx.last_error()); return 0; }
+    {   /* widescreen: the bridge can add one extra display mode (the game then derives its aspect from it, see force_custom_aspect) and scale the render size */
+        void (*set_mode)(uint32_t, uint32_t) = (void (*)(uint32_t, uint32_t))dlsym(h, "tf_d3d9_set_custom_mode");
+        void (*set_scale)(uint32_t) = (void (*)(uint32_t))dlsym(h, "tf_d3d9_set_render_scale");
+        unsigned cw = 1600, chh = 720;                          /* default 20:9 for 2400x1080 phones; config.txt TFD_CUSTOM_MODE=WxH or =0 (off) */
+        const char *cm = getenv("TFD_CUSTOM_MODE");
+        if (cm && cm[0]) { if (cm[0] == '0' && !cm[1]) cw = chh = 0; else if (sscanf(cm, "%ux%u", &cw, &chh) != 2) { cw = 1600; chh = 720; } }
+        if (set_mode && cw) { set_mode(cw, chh); L("[gfx] custom display mode %ux%u (config.txt TFD_CUSTOM_MODE=0 disables)", cw, chh); }
+        const char *rs = getenv("TFD_RENDER_SCALE");            /* 50, 67 or 100 (percent of the mode) */
+        if (set_scale && rs && rs[0]) { set_scale((uint32_t)atoi(rs)); L("[gfx] render scale %s%%", rs); }
+    }
     gfx_state = 1;
     L("[gfx] backend ready (%s)", path);
     return 1;
