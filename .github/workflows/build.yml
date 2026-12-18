@@ -32,7 +32,10 @@ on:
         default: "true"
       wcov:
         description: "true = compile lifted code with -fsanitize-coverage=trace-pc so the runtime COV watch can name the block that overwrites the TRIP slot (android only, slower game)"
-        default: "true"
+        default: "false"
+      diag:
+        description: "true = full per-function diagnostics in the runtime (-DTFD_DIAG: fring/trip-watch/step logs; slower). false = minimal hook, fast"
+        default: "false"
 
 permissions:
   contents: read
@@ -385,8 +388,10 @@ jobs:
           mkdir -p obj_rt
           python patches/gen_imports.py out/pe.json out/tfd_imports_gen.c 2>> out/py.err
           python patches/gen_bogus_subs.py out/undefined.txt out/bogus_subs.c 2>> out/py.err
+          DIAGFLAG=""; [ "${{ inputs.diag }}" = "true" ] && DIAGFLAG="-DTFD_DIAG"
+          echo "DIAGFLAG=$DIAGFLAG"
           for f in runtime/tfd_runtime.c out/tfd_imports_gen.c out/bogus_subs.c; do
-            $CC -c $OPT $GFXFLAG -fPIC -fno-strict-aliasing -w -Ipcrecomp/runtime/recomp32 -Iruntime "$f" -o "obj_rt/$(basename "$f" .c).o" 2>> out/rt-compile.err \
+            $CC -c $OPT $GFXFLAG $DIAGFLAG -fPIC -fno-strict-aliasing -w -Ipcrecomp/runtime/recomp32 -Iruntime "$f" -o "obj_rt/$(basename "$f" .c).o" 2>> out/rt-compile.err \
               || echo "runtime compile FAILED: $f"
           done
           head -30 out/rt-compile.err 2>/dev/null || true
