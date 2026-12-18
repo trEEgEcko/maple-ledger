@@ -177,11 +177,10 @@ jobs:
           new = (
               "extern void tfd_host_memmove(uint32_t dst, uint32_t src, uint32_t n);\n"
               "void sub_0079E6F0(void) {\n"
-              "    RECOMP_ENTER(0x0079E6F0u);\n"
               "    uint32_t _d = MEM32(esp + 4);\n"
               "    tfd_host_memmove(_d, MEM32(esp + 8), MEM32(esp + 12));\n"
               "    eax = _d;\n"
-              "    RECOMP_FLAGS_OUT(); esp += 4; return;\n"
+              "    esp += 4;\n"
               "}\n"
           )
           pat = re.compile(r'^void sub_0079E6F0\(void\) \{\n.*?^\}\n', re.S | re.M)
@@ -358,6 +357,8 @@ jobs:
           cat obj/*.err 2>/dev/null | grep -E 'error' | sed -E 's/^.*error: //' | sort | uniq -c | sort -rn | head -40 > out/compile-errors.txt || true
           echo "compiled objects: $(ls obj/*.o 2>/dev/null | wc -l)"
           echo "failed files: $(sort -u obj/failed.txt | wc -l)"
+          head -20 out/compile-errors.txt 2>/dev/null || true
+          sort -u obj/failed.txt
 
       - name: Link
         if: ${{ always() && inputs.gen_only != 'true' }}
