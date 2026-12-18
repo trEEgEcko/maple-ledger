@@ -74,9 +74,32 @@ static int gfx_init(void) {
     L("[gfx] backend ready (%s)", path);
     return 1;
 }
+/* profiler: wall time inside the D3D9 bridge (DXVK) vs idle (all guest threads asleep) vs the rest (guest code), reported every 3 s */
+static uint64_t prof_br_ns, prof_br_n, prof_t0, prof_idle0, prof_m_ns[1024], prof_m_n[1024];
+static void prof_report(uint64_t now) {
+    uint64_t wall = now - prof_t0, idle = g_prof_idle_ns - prof_idle0;
+    unsigned top[6] = {0}; int nt = 0;
+    for (unsigned i = 0; i < 1024; i++) {
+        if (!prof_m_n[i]) continue;
+        int k = nt < 6 ? nt++ : 5;
+        if (k == 5 && nt == 6 && prof_m_ns[i] <= prof_m_ns[top[5]]) continue;
+        top[k] = i;
+        for (int j = k; j > 0 && prof_m_ns[top[j]] > prof_m_ns[top[j - 1]]; j--) { unsigned x = top[j]; top[j] = top[j - 1]; top[j - 1] = x; }
+    }
+    L("[prof] wall=%.0fms bridge=%.0fms (%llu calls) idle=%.0fms guest~%.0fms", wall / 1e6, prof_br_ns / 1e6, (unsigned long long)prof_br_n, idle / 1e6, (wall - prof_br_ns - idle) / 1e6);
+    for (int k = 0; k < nt; k++) L("[prof]   m%u kind=%u meth=%u %.1fms x%llu", top[k], top[k] / D3D_NMETH, top[k] % D3D_NMETH, prof_m_ns[top[k]] / 1e6, (unsigned long long)prof_m_n[top[k]]);
+    memset(prof_m_ns, 0, sizeof prof_m_ns); memset(prof_m_n, 0, sizeof prof_m_n);
+    prof_br_ns = prof_br_n = 0; prof_t0 = now; prof_idle0 = g_prof_idle_ns;
+}
 static uint32_t gfx_do(uint32_t va, const uint32_t *args, uint32_t *argc) {
     int fatal = 0; *argc = 0;
+    uint64_t p0 = now_ns();
     uint32_t r = gfx.call(va, args, argc, &fatal);
+    { uint64_t p1 = now_ns(), dt = p1 - p0; unsigned mi = (va - D3D_VA_BASE) >> 3;
+      prof_br_ns += dt; prof_br_n++;
+      if (mi < 1024) { prof_m_ns[mi] += dt; prof_m_n[mi]++; }
+      if (!prof_t0) { prof_t0 = p1; prof_idle0 = g_prof_idle_ns; }
+      else if (p1 - prof_t0 >= 3000000000ull) prof_report(p1); }
     if (fatal) { L("[gfx] FATAL at 0x%08X from 0x%08X: %s", va, g_cur_func, gfx.last_error()); _exit(98); }
     return r;
 }
