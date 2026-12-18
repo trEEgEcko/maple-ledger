@@ -169,16 +169,17 @@ jobs:
 
       # The lifter produced an incomplete jump table for the backward-overlap path of the CRT memmove (0x79E6F0):
       # self-test showed 895 of 4968 cases wrong (esp -12, esi/edi not restored, bad bytes). That breaks the
-      # insertion sort of the scene node array. Replace the function with the host memmove (same cdecl semantics).
+      # insertion sort of the scene node array. Replace the function with a call to the runtime's host memmove (same cdecl semantics).
       - name: Patch lifted memmove
         run: |
           python3 - <<'PY'
           import glob, re, sys
           new = (
+              "extern void tfd_host_memmove(uint32_t dst, uint32_t src, uint32_t n);\n"
               "void sub_0079E6F0(void) {\n"
               "    RECOMP_ENTER(0x0079E6F0u);\n"
-              "    uint32_t _d = MEM32(esp + 4), _s = MEM32(esp + 8), _n = MEM32(esp + 12);\n"
-              "    if (_n) __builtin_memmove(&MEM8(_d), &MEM8(_s), (size_t)_n);\n"
+              "    uint32_t _d = MEM32(esp + 4);\n"
+              "    tfd_host_memmove(_d, MEM32(esp + 8), MEM32(esp + 12));\n"
               "    eax = _d;\n"
               "    RECOMP_FLAGS_OUT(); esp += 4; return;\n"
               "}\n"
