@@ -88,6 +88,13 @@ static void prof_report(uint64_t now) {
     }
     L("[prof] wall=%.0fms bridge=%.0fms (%llu calls) idle=%.0fms guest~%.0fms", wall / 1e6, prof_br_ns / 1e6, (unsigned long long)prof_br_n, idle / 1e6, (wall - prof_br_ns - idle) / 1e6);
     for (int k = 0; k < nt; k++) L("[prof]   m%u kind=%u meth=%u %.1fms x%llu", top[k], top[k] / D3D_NMETH, top[k] % D3D_NMETH, prof_m_ns[top[k]] / 1e6, (unsigned long long)prof_m_n[top[k]]);
+    for (int pass = 0; pass < 4; pass++) {      /* top idle blame by thread slot */
+        int bs = -1; for (int s = 0; s < MAXT; s++) if (g_prof_idle_slot[s] > 20000000ull && (bs < 0 || g_prof_idle_slot[s] > g_prof_idle_slot[bs])) bs = s;
+        if (bs < 0) break;
+        L("[prof]   idle slot=%d tid=%u start=0x%08X kind=%d h=0x%X nwait=%d %.0fms", bs, g_thr[bs].tid, g_thr[bs].start, g_thr[bs].wait_kind, g_thr[bs].wait_h, g_thr[bs].wait_n, g_prof_idle_slot[bs] / 1e6);
+        g_prof_idle_slot[bs] = 0;
+    }
+    memset(g_prof_idle_slot, 0, sizeof g_prof_idle_slot);
     memset(prof_m_ns, 0, sizeof prof_m_ns); memset(prof_m_n, 0, sizeof prof_m_n);
     prof_br_ns = prof_br_n = 0; prof_t0 = now; prof_idle0 = g_prof_idle_ns;
 }
