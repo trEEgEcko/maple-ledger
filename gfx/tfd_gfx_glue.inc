@@ -84,6 +84,7 @@ static int gfx_init(void) {
     L("[gfx] backend ready (%s)", path);
     return 1;
 }
+static void xa_report(void);   /* defined with the XAudio2 code further down */
 /* profiler: wall time inside the D3D9 bridge (DXVK) vs idle (all guest threads asleep) vs the rest (guest code), reported every 3 s */
 static uint64_t prof_br_ns, prof_br_n, prof_t0, prof_idle0, prof_m_ns[1024], prof_m_n[1024];
 static void prof_report(uint64_t now) {
@@ -105,6 +106,7 @@ static void prof_report(uint64_t now) {
         g_prof_idle_slot[bs] = 0;
     }
     memset(g_prof_idle_slot, 0, sizeof g_prof_idle_slot);
+    xa_report();
     memset(prof_m_ns, 0, sizeof prof_m_ns); memset(prof_m_n, 0, sizeof prof_m_n);
     prof_br_ns = prof_br_n = 0; prof_t0 = now; prof_idle0 = g_prof_idle_ns;
 }
