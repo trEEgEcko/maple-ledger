@@ -114,6 +114,12 @@ static uint32_t gfx_do(uint32_t va, const uint32_t *args, uint32_t *argc) {
     int fatal = 0; *argc = 0;
     uint64_t p0 = now_ns();
     uint32_t r = gfx.call(va, args, argc, &fatal);
+    {   /* trace what the game sees for display modes / resets (first 80) */
+        static unsigned nmode; unsigned mk = ((va - D3D_VA_BASE) >> 3) / D3D_NMETH, mm = ((va - D3D_VA_BASE) >> 3) % D3D_NMETH;
+        if (nmode < 80 && mk == 1 && mm == 6) { nmode++; L("[d3d9-mode] count adapter=%u fmt=%u -> %u (from 0x%08X)", args[1], args[2], r, g_cur_func); }
+        else if (nmode < 80 && mk == 1 && mm == 7 && args[4]) { nmode++; const uint32_t *m = (const uint32_t *)HP(args[4]); L("[d3d9-mode] enum adapter=%u fmt=%u idx=%u -> 0x%X %ux%u @%u fmt=%u", args[1], args[2], args[3], r, m[0], m[1], m[2], m[3]); }
+        else if (nmode < 80 && mk == 2 && mm == 16 && args[1]) { nmode++; L("[d3d9] Reset requested %ux%u -> 0x%X (from 0x%08X)", MEM32(args[1]), MEM32(args[1] + 4), r, g_cur_func); }
+    }
     { uint64_t p1 = now_ns(), dt = p1 - p0; unsigned mi = (va - D3D_VA_BASE) >> 3;
       prof_br_ns += dt; prof_br_n++;
       if (mi < 1024) { prof_m_ns[mi] += dt; prof_m_n[mi]++; }
